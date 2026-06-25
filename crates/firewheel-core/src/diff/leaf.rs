@@ -167,6 +167,11 @@ primitive_diff!(glam_30::Vec2, Vector2D);
 #[cfg(feature = "glam-30")]
 primitive_diff!(glam_30::Vec3, Vector3D);
 
+#[cfg(feature = "glam-32")]
+primitive_diff!(glam_32::Vec2, Vector2D);
+#[cfg(feature = "glam-32")]
+primitive_diff!(glam_32::Vec3, Vector3D);
+
 impl<A: ?Sized + Send + Sync + 'static> Diff for ArcGc<A> {
     fn diff<E: EventQueue>(&self, baseline: &Self, path: PathBuilder, event_queue: &mut E) {
         if !ArcGc::ptr_eq(self, baseline) {
@@ -376,3 +381,8 @@ non_trivial_notify!(glam_29::Vec3);
 non_trivial_notify!(glam_30::Vec2);
 #[cfg(feature = "glam-30")]
 non_trivial_notify!(glam_30::Vec3);
+
+#[cfg(feature = "glam-32")]
+non_trivial_notify!(glam_32::Vec2);
+#[cfg(feature = "glam-32")]
+non_trivial_notify!(glam_32::Vec3);
