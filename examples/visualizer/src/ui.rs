@@ -1,8 +1,9 @@
 use eframe::App;
 use egui::{
+    Pos2, Rect, Ui,
     emath::RectTransform,
     epaint::{self, PathStroke},
-    pos2, vec2, Pos2, Rect, Ui,
+    pos2, vec2,
 };
 use std::f32::consts::PI;
 
@@ -31,14 +32,14 @@ impl DemoApp {
         let (_id, rect) = ui.allocate_space(size);
 
         let mut output = self.audio_system.triple_buffer_state.output();
-        let Some(audio_data) = output.channels() else {
+        let Some(data) = output.data() else {
             return;
         };
-        let frames = audio_data[0].len();
+        let frames = data.frames;
 
-        let mut left_rect = rect.clone();
+        let mut left_rect = rect;
         left_rect.set_height(left_rect.height() / 2.0);
-        let mut right_rect = left_rect.clone();
+        let mut right_rect = left_rect;
         right_rect = right_rect.translate(vec2(0.0, left_rect.height()));
 
         let to_left_rect =
@@ -69,8 +70,8 @@ impl DemoApp {
                 .collect()
         };
 
-        let left_points = build_points(&audio_data[0], to_left_rect);
-        let right_points = build_points(&audio_data[1], to_right_rect);
+        let left_points = build_points(data.buffer.channel_slice(0).unwrap(), to_left_rect);
+        let right_points = build_points(data.buffer.channel_slice(1).unwrap(), to_right_rect);
 
         let color = if ui.style().visuals.dark_mode {
             egui::Color32::GREEN
@@ -108,10 +109,12 @@ impl App for DemoApp {
                 self.audio_system.play_sample();
             }
 
-            let mut enabled = self.audio_system.triple_buffer_params.enabled;
-            ui.checkbox(&mut enabled, "enabled").changed();
-            if enabled != self.audio_system.triple_buffer_params.enabled {
-                self.audio_system.set_enabled(enabled);
+            if ui
+                .checkbox(&mut self.audio_system.triple_buffer_bypassed, "enabled")
+                .changed()
+            {
+                self.audio_system
+                    .set_bypassed(self.audio_system.triple_buffer_bypassed);
             }
 
             if ui

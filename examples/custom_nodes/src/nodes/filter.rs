@@ -1,18 +1,17 @@
 //! This node applies a simple single-pole lowpass filter to a stereo signal.
 //!
-//! It also demonstrates how to make proper use of the parameter smoothers and
-//! declickers from the dsp module, as well as how to make proper use of the
-//! silence flags for optimization.
+//! It also demonstrates how to make proper use of the parameter smoothers from
+//! the dsp module, as well as how to make proper use of the silence flags for
+//! optimization.
 
 use std::f32::consts::PI;
 
+use firewheel::dsp::coeff_update::{CoeffUpdateFactor, CoeffUpdateMask};
+use firewheel::node::NodeError;
 use firewheel::{
     channel_config::{ChannelConfig, ChannelCount},
     diff::{Diff, Patch},
-    dsp::{
-        declick::{DeclickFadeCurve, Declicker},
-        volume::{Volume, DEFAULT_AMP_EPSILON},
-    },
+    dsp::volume::{Volume, DEFAULT_MIN_AMP},
     event::ProcEvents,
     node::{
         AudioNode, AudioNodeInfo, AudioNodeProcessor, ConstructProcessorContext, EmptyConfig,
@@ -35,10 +34,22 @@ use firewheel::{
 pub struct FilterNode {
     /// The cutoff frequency in hertz in the range `[20.0, 20_000.0]`.
     pub cutoff_hz: f32,
+
     /// The overall volume.
     pub volume: Volume,
-    /// Whether or not this node is enabled.
-    pub enabled: bool,
+
+    /// An exponent representing the rate at which DSP coefficients are
+    /// updated when parameters are being smoothed.
+    ///
+    /// Smaller values will produce less "stair-stepping" artifacts,
+    /// but will also consume more CPU.
+    ///
+    /// The resulting number of frames (samples in a single channel of audio)
+    /// that will elapse between each update is calculated as
+    /// `2^coeff_update_factor`.
+    ///
+    /// By default this is set to `4`.
+    pub coeff_update_factor: CoeffUpdateFactor,
 }
 
 impl Default for FilterNode {
@@ -46,7 +57,7 @@ impl Default for FilterNode {
         Self {
             cutoff_hz: 1_000.0,
             volume: Volume::default(),
-            enabled: true,
+            coeff_update_factor: CoeffUpdateFactor::default(),
         }
     }
 }
@@ -59,10 +70,10 @@ impl AudioNode for FilterNode {
 
     // Return information about your node. This method is only ever called
     // once.
-    fn info(&self, _config: &Self::Configuration) -> AudioNodeInfo {
+    fn info(&self, _config: &Self::Configuration) -> Result<AudioNodeInfo, NodeError> {
         // The builder pattern is used for future-proofness as it is likely that
         // more fields will be added in the future.
-        AudioNodeInfo::new()
+        Ok(AudioNodeInfo::new()
             // A static name used for debugging purposes.
             .debug_name("example_filter")
             // The configuration of the input/output ports.
@@ -70,6 +81,13 @@ impl AudioNode for FilterNode {
                 num_inputs: ChannelCount::STEREO,
                 num_outputs: ChannelCount::STEREO,
             })
+            // Since the number of inputs and outputs are equal and we don't have
+            // a wet/dry mix parameter, we can take advantage of in-place buffer
+            // optimizations.
+            //
+            // With this turned on, the number of inputs buffers in the process
+            // method will be `0`.
+            .in_place_buffers(true))
     }
 
     // Construct the realtime processor counterpart using the given information
@@ -81,14 +99,14 @@ impl AudioNode for FilterNode {
         &self,
         _config: &Self::Configuration,
         cx: ConstructProcessorContext,
-    ) -> impl AudioNodeProcessor {
+    ) -> Result<impl AudioNodeProcessor, NodeError> {
         // The reciprocal of the sample rate.
         let sample_rate_recip = cx.stream_info.sample_rate_recip as f32;
 
         let cutoff_hz = self.cutoff_hz.clamp(20.0, 20_000.0);
-        let gain = self.volume.amp_clamped(DEFAULT_AMP_EPSILON);
+        let gain = self.volume.amp_clamped(DEFAULT_MIN_AMP);
 
-        Processor {
+        Ok(Processor {
             filter_l: OnePoleLPBiquad::new(cutoff_hz, sample_rate_recip),
             filter_r: OnePoleLPBiquad::new(cutoff_hz, sample_rate_recip),
             cutoff_hz: SmoothedParam::new(
@@ -97,8 +115,8 @@ impl AudioNode for FilterNode {
                 cx.stream_info.sample_rate,
             ),
             gain: SmoothedParamBuffer::new(gain, Default::default(), cx.stream_info),
-            enable_declicker: Declicker::from_enabled(self.enabled),
-        }
+            coeff_update_mask: self.coeff_update_factor.mask(),
+        })
     }
 }
 
@@ -111,23 +129,31 @@ struct Processor {
     // This is similar to `SmoothedParam`, but it also contains an allocated buffer
     // for the smoothed values.
     gain: SmoothedParamBuffer,
-    // This struct is used to declick when enabling/disabling this node.
-    enable_declicker: Declicker,
+    coeff_update_mask: CoeffUpdateMask,
+}
+
+impl Processor {
+    fn reset(&mut self) {
+        self.filter_l.reset();
+        self.filter_r.reset();
+        self.cutoff_hz.reset_to_target();
+        self.gain.reset();
+    }
 }
 
 impl AudioNodeProcessor for Processor {
-    // The realtime process method.
-    fn process(
-        &mut self,
-        // Information about the process block.
-        info: &ProcInfo,
-        // The buffers of data to process.
-        buffers: ProcBuffers,
-        // The list of events for our node to process.
-        events: &mut ProcEvents,
-        // Extra buffers and utilities.
-        extra: &mut ProcExtra,
-    ) -> ProcessStatus {
+    // Called when there are new events for this node to process.
+    //
+    // This is called once before the first call to `process`, and after that
+    // it will be called whenever there are new events (including when the
+    // node is bypassed).
+    //
+    // Unless this node is bypassed, then [`AudioNodeProcessor::process`] will be
+    // called immediately after.
+    //
+    // This is always called in a realtime thread, so do not perform any
+    // realtime-unsafe operations.
+    fn events(&mut self, _info: &ProcInfo, events: &mut ProcEvents, _extra: &mut ProcExtra) {
         // Process the events.
         //
         // We don't need to keep around a `FilterNode` instance,
@@ -138,47 +164,58 @@ impl AudioNodeProcessor for Processor {
                     self.cutoff_hz.set_value(cutoff.clamp(20.0, 20_000.0));
                 }
                 FilterNodePatch::Volume(volume) => {
-                    self.gain.set_value(volume.amp_clamped(DEFAULT_AMP_EPSILON));
+                    self.gain.set_value(volume.amp_clamped(DEFAULT_MIN_AMP));
                 }
-                FilterNodePatch::Enabled(enabled) => {
-                    // Tell the declicker to crossfade.
-                    self.enable_declicker
-                        .fade_to_enabled(enabled, &extra.declick_values);
+                FilterNodePatch::CoeffUpdateFactor(factor) => {
+                    self.coeff_update_mask = factor.mask();
                 }
             }
         }
+    }
 
-        if self.enable_declicker.disabled() {
-            // Disabled. Bypass this node.
-            return ProcessStatus::Bypass;
-        }
+    // Called when the node has been fully bypassed/un-bypassed.
+    //
+    // The Firewheel processor automatically handles bypass declicking, so
+    // there is no need to handle that manually.
+    //
+    // This is always called in a realtime thread, so do not perform any
+    // realtime-unsafe operations.
+    fn bypassed(&mut self, _bypassed: bool) {
+        self.reset();
+    }
 
+    // The realtime process method.
+    //
+    // This is always called in a realtime thread, so do not perform any
+    // realtime-unsafe operations.
+    fn process(
+        &mut self,
+        // Information about the process block.
+        info: &ProcInfo,
+        // The buffers of data to process.
+        buffers: ProcBuffers,
+        // Extra buffers and utilities.
+        _extra: &mut ProcExtra,
+    ) -> ProcessStatus {
         // If the gain parameter is not currently smoothing and is silent, then
         // there is no need to process.
-        let gain_is_silent = self.gain.has_settled_at_or_below(DEFAULT_AMP_EPSILON);
+        let gain_is_silent = self.gain.has_settled_at_or_below(DEFAULT_MIN_AMP);
 
-        if (info.in_silence_mask.all_channels_silent(2) || gain_is_silent)
-            && self.enable_declicker.has_settled()
-        {
+        // Read the output silence mask since we are operating with in-place buffers.
+        if info.out_silence_mask.all_channels_silent(2) || gain_is_silent {
             // Outputs will be silent, so no need to process.
 
             // Reset the smoothers and filters since they don't need to smooth any
             // output.
-            self.cutoff_hz.reset_to_target();
-            self.gain.reset();
-            self.filter_l.reset();
-            self.filter_r.reset();
-            self.enable_declicker.reset_to_target();
+            self.reset();
 
             return ProcessStatus::ClearAllOutputs;
         }
 
-        // Get slices of the input and output buffers.
+        // Get slices of the output buffers.
         //
         // Doing it this way allows the compiler to better optimize the processing
         // loops below.
-        let in1 = &buffers.inputs[0][..info.frames];
-        let in2 = &buffers.inputs[1][..info.frames];
         let (out1, out2) = buffers.outputs.split_first_mut().unwrap();
         let out1 = &mut out1[..info.frames];
         let out2 = &mut out2[0][..info.frames];
@@ -194,15 +231,15 @@ impl AudioNodeProcessor for Processor {
                 let cutoff_hz = self.cutoff_hz.next_smoothed();
 
                 // Because recalculating filter coefficients is expensive, a trick like
-                // this can be used to only recalculate them every 32 frames.
-                if i & (32 - 1) == 0 {
+                // this can be used to only recalculate them every 16 frames.
+                if self.coeff_update_mask.do_update(i) {
                     self.filter_l
                         .set_cutoff(cutoff_hz, info.sample_rate_recip as f32);
                     self.filter_r.copy_cutoff_from(&self.filter_l);
                 }
 
-                let fl = self.filter_l.process(in1[i]);
-                let fr = self.filter_r.process(in2[i]);
+                let fl = self.filter_l.process(out1[i]);
+                let fr = self.filter_r.process(out2[i]);
 
                 out1[i] = fl * gain[i];
                 out2[i] = fr * gain[i];
@@ -219,22 +256,13 @@ impl AudioNodeProcessor for Processor {
             self.filter_r.copy_cutoff_from(&self.filter_l);
 
             for i in 0..info.frames {
-                let fl = self.filter_l.process(in1[i]);
-                let fr = self.filter_r.process(in2[i]);
+                let fl = self.filter_l.process(out1[i]);
+                let fr = self.filter_r.process(out2[i]);
 
                 out1[i] = fl * gain[i];
                 out2[i] = fr * gain[i];
             }
         }
-
-        // Crossfade between the wet and dry signals to declick enabling/disabling.
-        self.enable_declicker.process_crossfade(
-            buffers.inputs,
-            buffers.outputs,
-            info.frames,
-            &extra.declick_values,
-            DeclickFadeCurve::Linear,
-        );
 
         // Notify the engine that we have modified the output buffers.
         //

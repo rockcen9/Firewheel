@@ -2,12 +2,13 @@
 //!
 //! Base on the algorithm from <https://www.musicdsp.org/en/latest/Synthesis/244-direct-pink-noise-synthesis-with-auto-correlated-generator.html>
 
+use firewheel_core::node::NodeError;
 use firewheel_core::{
     channel_config::{ChannelConfig, ChannelCount},
     diff::{Diff, Patch},
     dsp::{
         filter::smoothing_filter::DEFAULT_SMOOTH_SECONDS,
-        volume::{Volume, DEFAULT_AMP_EPSILON},
+        volume::{DEFAULT_MIN_AMP, Volume},
     },
     event::ProcEvents,
     node::{
@@ -31,11 +32,11 @@ pub struct PinkNoiseGenNode {
     /// Note, pink noise is really loud, so prefer to use a value like
     /// `Volume::Linear(0.4)` or `Volume::Decibels(-18.0)`.
     pub volume: Volume,
-    /// Whether or not this node is enabled.
-    pub enabled: bool,
     /// The time in seconds of the internal smoothing filter.
     ///
-    /// By default this is set to `0.015` (15ms).
+    /// By default this is set to `0.023` (23ms). This value is chosen to be
+    /// roughly equal to a typical block size of 1024 samples (23 ms) to
+    /// eliminate stair-stepping for most games.
     pub smooth_seconds: f32,
 }
 
@@ -43,7 +44,6 @@ impl Default for PinkNoiseGenNode {
     fn default() -> Self {
         Self {
             volume: Volume::Linear(0.4),
-            enabled: true,
             smooth_seconds: DEFAULT_SMOOTH_SECONDS,
         }
     }
@@ -68,26 +68,26 @@ impl Default for PinkNoiseGenConfig {
 impl AudioNode for PinkNoiseGenNode {
     type Configuration = PinkNoiseGenConfig;
 
-    fn info(&self, _config: &Self::Configuration) -> AudioNodeInfo {
-        AudioNodeInfo::new()
+    fn info(&self, _config: &Self::Configuration) -> Result<AudioNodeInfo, NodeError> {
+        Ok(AudioNodeInfo::new()
             .debug_name("pink_noise_gen")
             .channel_config(ChannelConfig {
                 num_inputs: ChannelCount::ZERO,
                 num_outputs: ChannelCount::MONO,
-            })
+            }))
     }
 
     fn construct_processor(
         &self,
         config: &Self::Configuration,
         cx: ConstructProcessorContext,
-    ) -> impl AudioNodeProcessor {
+    ) -> Result<impl AudioNodeProcessor, NodeError> {
         // Seed cannot be zero.
         let seed = if config.seed == 0 { 17 } else { config.seed };
 
-        Processor {
+        Ok(Processor {
             gain: SmoothedParam::new(
-                self.volume.amp_clamped(DEFAULT_AMP_EPSILON),
+                self.volume.amp_clamped(DEFAULT_MIN_AMP),
                 SmootherConfig {
                     smooth_seconds: self.smooth_seconds,
                     ..Default::default()
@@ -98,7 +98,7 @@ impl AudioNode for PinkNoiseGenNode {
             fpd: seed,
             contrib: [0; 5],
             accum: 0,
-        }
+        })
     }
 }
 
@@ -116,28 +116,28 @@ struct Processor {
 }
 
 impl AudioNodeProcessor for Processor {
-    fn process(
-        &mut self,
-        info: &ProcInfo,
-        buffers: ProcBuffers,
-        events: &mut ProcEvents,
-        _extra: &mut ProcExtra,
-    ) -> ProcessStatus {
+    fn events(&mut self, info: &ProcInfo, events: &mut ProcEvents, _extra: &mut ProcExtra) {
         for patch in events.drain_patches::<PinkNoiseGenNode>() {
             match patch {
                 PinkNoiseGenNodePatch::Volume(vol) => {
-                    self.gain.set_value(vol.amp_clamped(DEFAULT_AMP_EPSILON));
+                    self.gain.set_value(vol.amp_clamped(DEFAULT_MIN_AMP));
                 }
                 PinkNoiseGenNodePatch::SmoothSeconds(seconds) => {
                     self.gain.set_smooth_seconds(seconds, info.sample_rate);
                 }
-                _ => {}
             }
 
             self.params.apply(patch);
         }
+    }
 
-        if !self.params.enabled || self.gain.has_settled_at_or_below(DEFAULT_AMP_EPSILON) {
+    fn process(
+        &mut self,
+        _info: &ProcInfo,
+        buffers: ProcBuffers,
+        _extra: &mut ProcExtra,
+    ) -> ProcessStatus {
+        if self.gain.has_settled_at_or_below(DEFAULT_MIN_AMP) {
             self.gain.reset_to_target();
             return ProcessStatus::ClearAllOutputs;
         }

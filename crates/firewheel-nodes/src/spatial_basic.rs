@@ -5,6 +5,7 @@
 #[cfg(not(feature = "std"))]
 use num_traits::Float;
 
+use firewheel_core::node::NodeError;
 use firewheel_core::{
     channel_config::{ChannelConfig, ChannelCount},
     diff::{Diff, Patch},
@@ -46,8 +47,8 @@ pub struct SpatialBasicNode {
     ///
     /// * `-x` is to the left of the listener, and `+x` is to the right of the listener
     /// * Larger absolute `y` and `z` values will make the signal sound farther away.
-    /// (The algorithm used by this node makes no distinction between `-y`, `+y`, `-z`,
-    /// and `+z`).
+    ///   (The algorithm used by this node makes no distinction between `-y`, `+y`, `-z`,
+    ///   and `+z`).
     ///
     /// By default this is set to `(0.0, 0.0, 0.0)`
     pub offset: Vec3,
@@ -57,13 +58,13 @@ pub struct SpatialBasicNode {
     /// of the channels is fully silent when panned hard left or right).
     ///
     /// Setting this to a value less than `1.0` can help remove some of the
-    /// jarringness of having a sound playing in only one ear.
+    /// jarring-ness of having a sound playing in only one ear.
     ///
     /// By default this is set to `0.6`.
     pub panning_threshold: f32,
 
     /// If `true`, then any stereo input signals will be downmixed to mono before
-    /// going throught the spatialization algorithm. If `false` then the left and
+    /// going through the spatialization algorithm. If `false` then the left and
     /// right channels will be processed independently.
     ///
     /// This has no effect if only one input channel is connected.
@@ -89,9 +90,11 @@ pub struct SpatialBasicNode {
 
     /// The time in seconds of the internal smoothing filter.
     ///
-    /// By default this is set to `0.015` (15ms).
+    /// By default this is set to `0.023` (23ms). This value is chosen to be
+    /// roughly equal to a typical block size of 1024 samples (23 ms) to
+    /// eliminate stair-stepping for most games.
     pub smooth_seconds: f32,
-    /// If the resutling gain (in raw amplitude, not decibels) is less than or equal
+    /// If the resulting gain (in raw amplitude, not decibels) is less than or equal
     /// to this value, the the gain will be clamped to `0` (silence).
     ///
     /// By default this is set to "0.0001" (-80 dB).
@@ -106,7 +109,7 @@ pub struct SpatialBasicNode {
     /// that will elapse between each update is calculated as
     /// `2^coeff_update_factor`.
     ///
-    /// By default this is set to `5`.
+    /// By default this is set to `4`.
     pub coeff_update_factor: CoeffUpdateFactor,
 }
 
@@ -202,23 +205,25 @@ struct ComputedValues {
 impl AudioNode for SpatialBasicNode {
     type Configuration = EmptyConfig;
 
-    fn info(&self, _config: &Self::Configuration) -> AudioNodeInfo {
-        AudioNodeInfo::new()
+    fn info(&self, _config: &Self::Configuration) -> Result<AudioNodeInfo, NodeError> {
+        Ok(AudioNodeInfo::new()
             .debug_name("spatial_basic")
             .channel_config(ChannelConfig {
                 num_inputs: ChannelCount::STEREO,
                 num_outputs: ChannelCount::STEREO,
-            })
+            }))
+        // TODO: Once the scheduler gets in-place processing support, use
+        // in-place processing for this node.
     }
 
     fn construct_processor(
         &self,
         _config: &Self::Configuration,
         cx: ConstructProcessorContext,
-    ) -> impl AudioNodeProcessor {
+    ) -> Result<impl AudioNodeProcessor, NodeError> {
         let computed_values = self.compute_values();
 
-        Processor {
+        Ok(Processor {
             gain_l: SmoothedParam::new(
                 computed_values.gain_l,
                 SmootherConfig {
@@ -244,7 +249,7 @@ impl AudioNode for SpatialBasicNode {
                 self.coeff_update_factor,
             ),
             params: *self,
-        }
+        })
     }
 }
 
@@ -257,21 +262,23 @@ struct Processor {
     params: SpatialBasicNode,
 }
 
+impl Processor {
+    fn reset(&mut self) {
+        self.gain_l.reset_to_target();
+        self.gain_r.reset_to_target();
+        self.distance_attenuator.reset();
+    }
+}
+
 impl AudioNodeProcessor for Processor {
-    fn process(
-        &mut self,
-        info: &ProcInfo,
-        buffers: ProcBuffers,
-        events: &mut ProcEvents,
-        extra: &mut ProcExtra,
-    ) -> ProcessStatus {
+    fn events(&mut self, info: &ProcInfo, events: &mut ProcEvents, _extra: &mut ProcExtra) {
         let mut updated = false;
         for mut patch in events.drain_patches::<SpatialBasicNode>() {
             match &mut patch {
-                SpatialBasicNodePatch::Offset(offset) => {
-                    if !(offset.x.is_finite() && offset.y.is_finite() && offset.z.is_finite()) {
-                        *offset = Vec3::default();
-                    }
+                SpatialBasicNodePatch::Offset(offset)
+                    if !(offset.x.is_finite() && offset.y.is_finite() && offset.z.is_finite()) =>
+                {
+                    *offset = Vec3::default();
                 }
                 SpatialBasicNodePatch::PanningThreshold(threshold) => {
                     *threshold = threshold.clamp(0.0, 1.0);
@@ -310,17 +317,23 @@ impl AudioNodeProcessor for Processor {
 
             if info.prev_output_was_silent {
                 // Previous block was silent, so no need to smooth.
-                self.gain_l.reset_to_target();
-                self.gain_r.reset_to_target();
-                self.distance_attenuator.reset();
+                self.reset();
             }
         }
+    }
 
+    fn bypassed(&mut self, _bypassed: bool) {
+        self.reset();
+    }
+
+    fn process(
+        &mut self,
+        info: &ProcInfo,
+        buffers: ProcBuffers,
+        extra: &mut ProcExtra,
+    ) -> ProcessStatus {
         if info.in_silence_mask.all_channels_silent(2) {
-            self.gain_l.reset_to_target();
-            self.gain_r.reset_to_target();
-            self.distance_attenuator.reset();
-
+            self.reset();
             return ProcessStatus::ClearAllOutputs;
         }
 
@@ -403,7 +416,7 @@ impl AudioNodeProcessor for Processor {
             self.gain_r.reset_to_target();
             self.distance_attenuator.reset();
 
-            return ProcessStatus::ClearAllOutputs;
+            ProcessStatus::ClearAllOutputs
         } else {
             ProcessStatus::OutputsModified
         }

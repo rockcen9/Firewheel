@@ -1,14 +1,14 @@
 use bevy_platform::prelude::Vec;
+use firewheel_core::node::NodeError;
 use firewheel_core::{
     channel_config::{ChannelConfig, NonZeroChannelCount},
-    event::ProcEvents,
     mask::{MaskType, SilenceMask},
     node::{
         AudioNode, AudioNodeInfo, AudioNodeProcessor, ConstructProcessorContext, ProcBuffers,
         ProcExtra, ProcInfo, ProcStreamCtx, ProcessStatus,
     },
 };
-use smallvec::{smallvec, SmallVec};
+use smallvec::{SmallVec, smallvec};
 
 /// The configuration for a [`DelayCompensationNode`]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -45,20 +45,22 @@ pub struct DelayCompensationNode;
 impl AudioNode for DelayCompensationNode {
     type Configuration = DelayCompNodeConfig;
 
-    fn info(&self, config: &Self::Configuration) -> AudioNodeInfo {
-        AudioNodeInfo::new()
+    fn info(&self, config: &Self::Configuration) -> Result<AudioNodeInfo, NodeError> {
+        Ok(AudioNodeInfo::new()
             .debug_name("stereo_to_mono")
             .channel_config(ChannelConfig {
                 num_inputs: config.channels.get(),
                 num_outputs: config.channels.get(),
-            })
+            }))
+        // TODO: Once the scheduler gets in-place processing support, use
+        // in-place processing for this node.
     }
 
     fn construct_processor(
         &self,
         config: &Self::Configuration,
         _cx: ConstructProcessorContext,
-    ) -> impl AudioNodeProcessor {
+    ) -> Result<impl AudioNodeProcessor, NodeError> {
         let channels = config.channels.get().get() as usize;
         let buffer_len = channels * config.delay_frames;
 
@@ -66,12 +68,12 @@ impl AudioNode for DelayCompensationNode {
         buffer.reserve_exact(buffer_len);
         buffer.resize(buffer_len, 0.0);
 
-        Processor {
+        Ok(Processor {
             buffer,
             delay_frames: config.delay_frames,
             ptr: 0,
             num_silent_frames_per_channel: smallvec![config.delay_frames; channels],
-        }
+        })
     }
 }
 
@@ -83,11 +85,20 @@ struct Processor {
 }
 
 impl AudioNodeProcessor for Processor {
+    fn bypassed(&mut self, bypassed: bool) {
+        if !bypassed {
+            self.buffer.fill(0.0);
+            self.ptr = 0;
+            for ch in self.num_silent_frames_per_channel.iter_mut() {
+                *ch = self.buffer.len();
+            }
+        }
+    }
+
     fn process(
         &mut self,
         info: &ProcInfo,
         buffers: ProcBuffers,
-        _events: &mut ProcEvents,
         _extra: &mut ProcExtra,
     ) -> ProcessStatus {
         if self.delay_frames == 0 {
@@ -97,11 +108,7 @@ impl AudioNodeProcessor for Processor {
         // TODO: Use constant mask instead
         let mut out_silence_mask = SilenceMask::NONE_SILENT;
 
-        let extra_input_frames = if info.frames > self.delay_frames {
-            info.frames - self.delay_frames
-        } else {
-            0
-        };
+        let extra_input_frames = info.frames.saturating_sub(self.delay_frames);
         let first_copy_frames = info.frames.min(self.delay_frames - self.ptr);
         let second_copy_frames = (info.frames - first_copy_frames).min(self.ptr);
 

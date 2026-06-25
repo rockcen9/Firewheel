@@ -1,10 +1,12 @@
 use arrayvec::ArrayVec;
 use core::fmt::Debug;
+use core::num::NonZeroUsize;
 use smallvec::SmallVec;
 use thunderdome::Arena;
 
 use firewheel_core::{
     channel_config::MAX_CHANNELS,
+    dsp::buffer::SequentialBuffer,
     mask::{ConnectedMask, ConstantMask, MaskType, SilenceMask},
     node::{AudioNodeProcessor, ProcBuffers, ProcessStatus},
 };
@@ -12,7 +14,7 @@ use firewheel_core::{
 use super::{InsertedSum, NodeID};
 
 #[cfg(not(feature = "std"))]
-use bevy_platform::prelude::{vec, Box, Vec};
+use bevy_platform::prelude::{Box, Vec, vec};
 
 /// A special scheduled node that has zero inputs and outputs. It
 /// processes before all other nodes in the graph.
@@ -50,12 +52,14 @@ pub(super) struct ScheduledNode {
 
     pub in_connected_mask: ConnectedMask,
     pub out_connected_mask: ConnectedMask,
+    pub node_wants_in_place_buffers: bool,
+    pub is_in_place_buffers: bool,
 
     pub sum_inputs: Vec<InsertedSum>,
 }
 
 impl ScheduledNode {
-    pub fn new(id: NodeID, debug_name: &'static str) -> Self {
+    pub fn new(id: NodeID, debug_name: &'static str, node_wants_in_place_buffers: bool) -> Self {
         Self {
             id,
             debug_name,
@@ -63,6 +67,8 @@ impl ScheduledNode {
             output_buffers: SmallVec::new(),
             in_connected_mask: ConnectedMask::default(),
             out_connected_mask: ConnectedMask::default(),
+            node_wants_in_place_buffers,
+            is_in_place_buffers: false,
             sum_inputs: Vec::new(),
         }
     }
@@ -120,6 +126,10 @@ impl Debug for ScheduledNode {
             write!(f, "]")?;
         }
 
+        if self.node_wants_in_place_buffers {
+            write!(f, " | in_place: {}", self.is_in_place_buffers)?;
+        }
+
         if !self.input_buffers.is_empty() {
             write!(f, " | in_clear: [")?;
 
@@ -164,7 +174,7 @@ pub struct NodeHeapData {
     pub id: NodeID,
     pub processor: Box<dyn AudioNodeProcessor>,
     pub is_pre_process: bool,
-    //pub event_buffer_indices: Vec<u32>,
+    pub in_place_buffers: bool,
 }
 
 pub struct ScheduleHeapData {
@@ -230,6 +240,9 @@ pub struct CompiledSchedule {
     buffers: Vec<f32>,
     buffer_flags: Vec<BufferFlags>,
     num_buffers: usize,
+
+    bypass_declick_buffer: SequentialBuffer<f32>,
+
     max_block_frames: usize,
     graph_in_node_id: NodeID,
 }
@@ -268,6 +281,7 @@ impl CompiledSchedule {
         pre_proc_nodes: Vec<PreProcNode>,
         schedule: Vec<ScheduledNode>,
         num_buffers: usize,
+        max_num_node_out_buffers: usize,
         max_block_frames: usize,
         graph_in_node_id: NodeID,
     ) -> Self {
@@ -290,9 +304,31 @@ impl CompiledSchedule {
                 num_buffers
             ],
             num_buffers,
+            bypass_declick_buffer: SequentialBuffer::new(
+                NonZeroUsize::new(max_num_node_out_buffers).unwrap_or(NonZeroUsize::MIN),
+                max_block_frames,
+            ),
             max_block_frames,
             graph_in_node_id,
         }
+    }
+
+    #[cfg(feature = "node_profiling")]
+    pub fn num_nodes(&self) -> usize {
+        self.pre_proc_nodes.len() + self.schedule.len()
+    }
+
+    #[cfg(feature = "node_profiling")]
+    pub fn iter_node_ids(&self) -> impl Iterator<Item = NodeID> + use<'_> {
+        self.pre_proc_nodes
+            .iter()
+            .map(|n| n.id)
+            .chain(self.schedule.iter().map(|n| n.id))
+    }
+
+    #[cfg(feature = "node_profiling")]
+    pub fn graph_in_node_id(&self) -> NodeID {
+        self.graph_in_node_id
     }
 
     pub fn max_block_frames(&self) -> usize {
@@ -303,6 +339,7 @@ impl CompiledSchedule {
         &mut self,
         frames: usize,
         num_stream_inputs: usize,
+        force_clear_buffers: bool,
         fill_inputs: impl FnOnce(&mut [&mut [f32]]) -> SilenceMask,
     ) {
         let frames = frames.min(self.max_block_frames);
@@ -311,33 +348,44 @@ impl CompiledSchedule {
         let max_block_frames = self.max_block_frames;
 
         let graph_in_node = self.schedule.first().unwrap();
+        let fill_input_num_channels = num_stream_inputs.min(graph_in_node.output_buffers.len());
 
-        let mut inputs: ArrayVec<&mut [f32], MAX_CHANNELS> = ArrayVec::new();
+        let silence_mask = {
+            let mut inputs: ArrayVec<&mut [f32], MAX_CHANNELS> = ArrayVec::new();
 
-        let fill_input_len = num_stream_inputs.min(graph_in_node.output_buffers.len());
+            for i in 0..fill_input_num_channels {
+                // SAFETY: Output buffer indices within a single node are guaranteed non-overlapping
+                // by the buffer allocator, and the buffer indices are guaranteed to be in bounds by
+                // the buffer allocator.
+                inputs.push(unsafe {
+                    core::slice::from_raw_parts_mut(
+                        buffers_ptr
+                            .add(graph_in_node.output_buffers[i].buffer_index * max_block_frames),
+                        frames,
+                    )
+                });
+            }
 
-        for i in 0..fill_input_len {
-            // SAFETY: Output buffer indexes within a single node are guaranteed non-overlapping by the buffer allocator.
-            inputs.push(unsafe {
-                core::slice::from_raw_parts_mut(
-                    buffers_ptr
-                        .add(graph_in_node.output_buffers[i].buffer_index * max_block_frames),
-                    frames,
-                )
-            });
-        }
+            (fill_inputs)(inputs.as_mut_slice())
+        };
 
-        let silence_mask = (fill_inputs)(inputs.as_mut_slice());
-
-        for i in 0..fill_input_len {
+        for i in 0..fill_input_num_channels {
             let buffer_index = graph_in_node.output_buffers[i].buffer_index;
-            flag_mut(&mut self.buffer_flags, buffer_index)
-                .set_silent(silence_mask.is_channel_silent(i), frames_u16);
+            let is_silent = silence_mask.is_channel_silent(i);
+
+            flag_mut(&mut self.buffer_flags, buffer_index).set_silent(is_silent, frames_u16);
         }
 
-        if fill_input_len < graph_in_node.output_buffers.len() {
-            for b in graph_in_node.output_buffers.iter().skip(fill_input_len) {
-                // SAFETY: Each buffer index is used once per iteration.
+        for b in graph_in_node
+            .output_buffers
+            .iter()
+            .skip(fill_input_num_channels)
+        {
+            let f = flag_mut(&mut self.buffer_flags, b.buffer_index);
+
+            if !f.silent || force_clear_buffers {
+                // SAFETY: Each buffer index is used once per iteration, and the buffer indices
+                // are guaranteed to be in bounds by the buffer allocator.
                 let buf_slice = unsafe {
                     core::slice::from_raw_parts_mut(
                         buffers_ptr.add(b.buffer_index * max_block_frames),
@@ -345,9 +393,9 @@ impl CompiledSchedule {
                     )
                 };
                 buf_slice.fill(0.0);
-
-                flag_mut(&mut self.buffer_flags, b.buffer_index).set_silent(true, frames_u16);
             }
+
+            f.set_silent(true, frames_u16);
         }
 
         // Make sure all buffers that are marked as silent/constant remain that
@@ -355,8 +403,9 @@ impl CompiledSchedule {
         for i in 0..self.num_buffers {
             let flag = flag_mut(&mut self.buffer_flags, i);
 
-            if (flag.silent || flag.constant) && flag.frames < frames_u16 {
-                // SAFETY: Each buffer index `i` is used once per iteration.
+            if flag.frames < frames_u16 && (flag.silent || flag.constant) {
+                // SAFETY: Each buffer index `i` is used once per iteration, and the buffer
+                // indices are guaranteed to be in bounds by the buffer allocator.
                 let buf_slice = unsafe {
                     core::slice::from_raw_parts_mut(buffers_ptr.add(i * max_block_frames), frames)
                 };
@@ -377,7 +426,7 @@ impl CompiledSchedule {
         &mut self,
         frames: usize,
         num_stream_outputs: usize,
-        read_outputs: impl FnOnce(&[&[f32]], SilenceMask),
+        read_outputs: impl FnOnce(&mut [&mut [f32]], SilenceMask),
     ) {
         let frames = frames.min(self.max_block_frames);
         let buffers_ptr = self.buffers.as_mut_ptr();
@@ -385,7 +434,7 @@ impl CompiledSchedule {
 
         let graph_out_node = self.schedule.last().unwrap();
 
-        let mut outputs: ArrayVec<&[f32], MAX_CHANNELS> = ArrayVec::new();
+        let mut outputs: ArrayVec<&mut [f32], MAX_CHANNELS> = ArrayVec::new();
 
         let mut silence_mask = SilenceMask::NONE_SILENT;
 
@@ -398,7 +447,9 @@ impl CompiledSchedule {
                 silence_mask.set_channel(i, true);
             }
 
-            // SAFETY: Input buffer indexes within a single node are guaranteed non-overlapping by the buffer allocator.
+            // SAFETY: Input buffer indices within a single node are guaranteed
+            // non-overlapping by the buffer allocator, and the buffer indices
+            // are guaranteed to be in bounds by the buffer allocator.
             outputs.push(unsafe {
                 core::slice::from_raw_parts_mut(
                     buffers_ptr.add(buffer_index * max_block_frames),
@@ -407,7 +458,7 @@ impl CompiledSchedule {
             });
         }
 
-        (read_outputs)(outputs.as_slice(), silence_mask);
+        (read_outputs)(outputs.as_mut_slice(), silence_mask);
     }
 
     #[cfg(feature = "scheduled_events")]
@@ -418,17 +469,8 @@ impl CompiledSchedule {
     pub fn process(
         &mut self,
         frames: usize,
-        debug_force_clear_buffers: bool,
-        mut process: impl FnMut(
-            NodeID,
-            SilenceMask,
-            SilenceMask,
-            ConstantMask,
-            ConstantMask,
-            ConnectedMask,
-            ConnectedMask,
-            ProcBuffers,
-        ) -> ProcessStatus,
+        force_clear_buffers: bool,
+        mut process: impl FnMut(ProcessNodeInfo<'_, '_>) -> ProcessStatus,
     ) {
         let frames = frames.min(self.max_block_frames);
         let frames_u16 = frames as u16;
@@ -438,34 +480,37 @@ impl CompiledSchedule {
         let mut inputs: ArrayVec<&[f32], MAX_CHANNELS> = ArrayVec::new();
         let mut outputs: ArrayVec<&mut [f32], MAX_CHANNELS> = ArrayVec::new();
 
-        for pre_proc_node in self.pre_proc_nodes.iter() {
-            if pre_proc_node.id == self.graph_in_node_id {
-                continue;
-            }
-
-            (process)(
-                pre_proc_node.id,
-                SilenceMask::NONE_SILENT,
-                SilenceMask::NONE_SILENT,
-                ConstantMask::NONE_CONSTANT,
-                ConstantMask::NONE_CONSTANT,
-                ConnectedMask::NONE_CONNECTED,
-                ConnectedMask::NONE_CONNECTED,
-                ProcBuffers {
+        for pre_proc_node in self
+            .pre_proc_nodes
+            .iter()
+            .filter(|n| n.id != self.graph_in_node_id)
+        {
+            (process)(ProcessNodeInfo {
+                node_id: pre_proc_node.id,
+                in_silence_mask: SilenceMask::NONE_SILENT,
+                out_silence_mask: SilenceMask::NONE_SILENT,
+                in_constant_mask: ConstantMask::NONE_CONSTANT,
+                out_constant_mask: ConstantMask::NONE_CONSTANT,
+                in_connected_mask: ConnectedMask::NONE_CONNECTED,
+                out_connected_mask: ConnectedMask::NONE_CONNECTED,
+                proc_buffers: ProcBuffers {
                     inputs: &[],
                     outputs: &mut [],
                 },
-            );
+                bypass_declick_buffer: &mut self.bypass_declick_buffer,
+            });
         }
 
-        for scheduled_node in self.schedule.iter() {
-            if scheduled_node.id == self.graph_in_node_id {
-                continue;
-            }
-
+        for scheduled_node in self
+            .schedule
+            .iter()
+            .filter(|n| n.id != self.graph_in_node_id)
+        {
             for inserted_sum in scheduled_node.sum_inputs.iter() {
                 // SAFETY: buffers_ptr is derived from &mut self.buffers.
-                // Buffer indexes in sum_inputs are guaranteed non-overlapping by the buffer allocator.
+                // Buffer indices in sum_inputs are guaranteed non-overlapping by
+                // the buffer allocator, and the buffer indices are guaranteed to
+                // be in bounds by the buffer allocator.
                 unsafe {
                     sum_inputs(
                         inserted_sum,
@@ -485,38 +530,121 @@ impl CompiledSchedule {
             inputs.clear();
             outputs.clear();
 
-            for (i, b) in scheduled_node.input_buffers.iter().enumerate() {
-                // SAFETY: Input buffer indexes within a single node are guaranteed non-overlapping by the buffer allocator.
+            let copy_in_place_buffers =
+                scheduled_node.node_wants_in_place_buffers && !scheduled_node.is_in_place_buffers;
+
+            if copy_in_place_buffers {
+                for (in_buf, out_buf) in scheduled_node
+                    .input_buffers
+                    .iter()
+                    .zip(scheduled_node.output_buffers.iter())
+                {
+                    // SAFETY: Input and output buffer indices are guaranteed distinct by the buffer
+                    // allocator when `!scheduled_node.node_wants_in_place_buffers || !scheduled_node.is_in_place_buffers`,
+                    // and the buffer indices are guaranteed to be in bounds by the buffer allocator.
+                    let (in_buf_slice, out_buf_slice) = unsafe {
+                        (
+                            core::slice::from_raw_parts_mut(
+                                buffers_ptr.add(in_buf.buffer_index * max_block_frames),
+                                frames,
+                            ),
+                            core::slice::from_raw_parts_mut(
+                                buffers_ptr.add(out_buf.buffer_index * max_block_frames),
+                                frames,
+                            ),
+                        )
+                    };
+
+                    let in_flag = *flag_mut(&mut self.buffer_flags, in_buf.buffer_index);
+                    let out_flag = flag_mut(&mut self.buffer_flags, out_buf.buffer_index);
+
+                    if in_buf.should_clear {
+                        if !out_flag.silent || force_clear_buffers {
+                            out_buf_slice.fill(0.0);
+                            out_flag.set_silent(true, frames_u16);
+                        }
+                    } else {
+                        if in_flag.constant {
+                            if !out_flag.constant
+                                || out_buf_slice[0] != in_buf_slice[0]
+                                || force_clear_buffers
+                            {
+                                out_buf_slice.fill(in_buf_slice[0]);
+                            }
+                        } else {
+                            out_buf_slice.copy_from_slice(in_buf_slice);
+                        }
+
+                        *out_flag = in_flag;
+                    }
+                }
+            }
+
+            let skip_inputs = if copy_in_place_buffers {
+                scheduled_node
+                    .input_buffers
+                    .len()
+                    .min(scheduled_node.output_buffers.len())
+            } else {
+                0
+            };
+
+            for (i, b) in scheduled_node
+                .input_buffers
+                .iter()
+                .skip(skip_inputs)
+                .enumerate()
+            {
+                // SAFETY: Input buffer indices within a single node are guaranteed
+                // non-overlapping by the buffer allocator, and the buffer indices
+                // are guaranteed to be in bounds by the buffer allocator.
                 let buf = unsafe {
                     core::slice::from_raw_parts_mut(
                         buffers_ptr.add(b.buffer_index * max_block_frames),
                         frames,
                     )
                 };
+
                 let flag = flag_mut(&mut self.buffer_flags, b.buffer_index);
 
-                if b.should_clear && (!flag.silent || debug_force_clear_buffers) {
+                if b.should_clear && (!flag.silent || force_clear_buffers) {
                     buf.fill(0.0);
                     flag.set_silent(true, frames_u16);
                 }
 
-                in_silence_mask.set_channel(i, flag.silent);
-                in_constant_mask.set_channel(i, flag.constant);
+                if !scheduled_node.node_wants_in_place_buffers
+                    || i + skip_inputs >= scheduled_node.output_buffers.len()
+                {
+                    in_silence_mask.set_channel(i, flag.silent);
+                    in_constant_mask.set_channel(i, flag.constant);
 
-                inputs.push(buf);
+                    inputs.push(buf);
+                }
             }
 
             for (i, b) in scheduled_node.output_buffers.iter().enumerate() {
-                // SAFETY: Output buffer indexes within a single node are guaranteed non-overlapping by the buffer allocator.
+                // SAFETY: Output buffer indices within a single node are guaranteed
+                // non-overlapping by the buffer allocator, and the buffer indices
+                // are guaranteed to be in bounds by the buffer allocator.
                 let buf = unsafe {
                     core::slice::from_raw_parts_mut(
                         buffers_ptr.add(b.buffer_index * max_block_frames),
                         frames,
                     )
                 };
+
                 let flag = flag_mut(&mut self.buffer_flags, b.buffer_index);
 
-                if debug_force_clear_buffers {
+                let clear_buffer = if scheduled_node.node_wants_in_place_buffers
+                    && i < scheduled_node.input_buffers.len()
+                {
+                    // buffer has already been processed as an input above
+                    false
+                } else {
+                    force_clear_buffers
+                };
+
+                if clear_buffer {
                     buf.fill(0.0);
                     flag.set_silent(true, frames_u16);
                 }
@@ -527,19 +655,20 @@ impl CompiledSchedule {
                 outputs.push(buf);
             }
 
-            let status = (process)(
-                scheduled_node.id,
+            let status = (process)(ProcessNodeInfo {
+                node_id: scheduled_node.id,
                 in_silence_mask,
                 out_silence_mask,
                 in_constant_mask,
                 out_constant_mask,
-                scheduled_node.in_connected_mask,
-                scheduled_node.out_connected_mask,
-                ProcBuffers {
+                in_connected_mask: scheduled_node.in_connected_mask,
+                out_connected_mask: scheduled_node.out_connected_mask,
+                proc_buffers: ProcBuffers {
                     inputs: inputs.as_slice(),
                     outputs: outputs.as_mut_slice(),
                 },
-            );
+                bypass_declick_buffer: &mut self.bypass_declick_buffer,
+            });
 
             match status {
                 ProcessStatus::ClearAllOutputs => {
@@ -547,8 +676,9 @@ impl CompiledSchedule {
                     for b in scheduled_node.output_buffers.iter() {
                         let flag = flag_mut(&mut self.buffer_flags, b.buffer_index);
 
-                        if !flag.silent || debug_force_clear_buffers {
-                            // SAFETY: Each buffer index is used once per iteration.
+                        if !flag.silent || force_clear_buffers {
+                            // SAFETY: Each buffer index is used once per iteration, and the buffer
+                            // indices are guaranteed to be in bounds by the buffer allocator.
                             unsafe {
                                 core::slice::from_raw_parts_mut(
                                     buffers_ptr.add(b.buffer_index * max_block_frames),
@@ -561,45 +691,45 @@ impl CompiledSchedule {
                     }
                 }
                 ProcessStatus::Bypass => {
-                    for (in_buf, out_buf) in scheduled_node
-                        .input_buffers
-                        .iter()
-                        .zip(scheduled_node.output_buffers.iter())
-                    {
-                        let in_flag = *flag_mut(&mut self.buffer_flags, in_buf.buffer_index);
-                        let out_flag = flag_mut(&mut self.buffer_flags, out_buf.buffer_index);
+                    if !scheduled_node.node_wants_in_place_buffers {
+                        for (in_buf, out_buf) in scheduled_node
+                            .input_buffers
+                            .iter()
+                            .zip(scheduled_node.output_buffers.iter())
+                        {
+                            let in_flag = *flag_mut(&mut self.buffer_flags, in_buf.buffer_index);
+                            let out_flag = flag_mut(&mut self.buffer_flags, out_buf.buffer_index);
 
-                        if in_flag.silent {
-                            if !out_flag.silent || debug_force_clear_buffers {
-                                // SAFETY: Each buffer index is used once per iteration.
-                                unsafe {
+                            // SAFETY: Input and output buffer indices are guaranteed distinct by the buffer
+                            // allocator when `!scheduled_node.node_wants_in_place_buffers || !scheduled_node.is_in_place_buffers`,
+                            // and the buffer indices are guaranteed to be in bounds by the buffer allocator.
+                            let (in_buf_slice, out_buf_slice) = unsafe {
+                                (
+                                    core::slice::from_raw_parts_mut(
+                                        buffers_ptr.add(in_buf.buffer_index * max_block_frames),
+                                        frames,
+                                    ),
                                     core::slice::from_raw_parts_mut(
                                         buffers_ptr.add(out_buf.buffer_index * max_block_frames),
                                         frames,
-                                    )
-                                }
-                                .fill(0.0);
-                                out_flag.set_silent(true, frames_u16);
-                            }
-                        } else {
-                            // SAFETY: Input and output buffer indexes are guaranteed distinct by the buffer allocator.
-                            let in_buf_slice = unsafe {
-                                core::slice::from_raw_parts_mut(
-                                    buffers_ptr.add(in_buf.buffer_index * max_block_frames),
-                                    frames,
-                                )
-                            };
-                            let out_buf_slice = unsafe {
-                                core::slice::from_raw_parts_mut(
-                                    buffers_ptr.add(out_buf.buffer_index * max_block_frames),
-                                    frames,
+                                    ),
                                 )
                             };
 
-                            out_buf_slice.copy_from_slice(in_buf_slice);
+                            if in_flag.constant {
+                                if !out_flag.constant
+                                    || out_buf_slice[0] != in_buf_slice[0]
+                                    || force_clear_buffers
+                                {
+                                    out_buf_slice.fill(in_buf_slice[0]);
+                                }
+                            } else {
+                                out_buf_slice.copy_from_slice(in_buf_slice);
+                            }
+
                             *out_flag = in_flag;
                         }
-                    }
+                    } // Else input has already been copied to output
 
                     for b in scheduled_node
                         .output_buffers
@@ -608,8 +738,9 @@ impl CompiledSchedule {
                     {
                         let s = flag_mut(&mut self.buffer_flags, b.buffer_index);
 
-                        if !s.silent || debug_force_clear_buffers {
-                            // SAFETY: Each buffer index is used once per iteration.
+                        if !s.silent || force_clear_buffers {
+                            // SAFETY: Each buffer index is used once per iteration, and the buffer indices
+                            // are guaranteed to be in bounds by the buffer allocator.
                             unsafe {
                                 core::slice::from_raw_parts_mut(
                                     buffers_ptr.add(b.buffer_index * max_block_frames),
@@ -640,7 +771,8 @@ impl CompiledSchedule {
 
                             if constant_mask.is_channel_constant(i) {
                                 flag.constant = true;
-                                // SAFETY: Each buffer index is used once per iteration.
+                                // SAFETY: Each buffer index is used once per iteration, and the buffer
+                                // indices are guaranteed to be in bounds by the buffer allocator.
                                 flag.silent = unsafe {
                                     core::slice::from_raw_parts_mut(
                                         buffers_ptr.add(b.buffer_index * max_block_frames),
@@ -659,9 +791,21 @@ impl CompiledSchedule {
     }
 }
 
+pub(crate) struct ProcessNodeInfo<'a, 'b> {
+    pub node_id: NodeID,
+    pub in_silence_mask: SilenceMask,
+    pub out_silence_mask: SilenceMask,
+    pub in_constant_mask: ConstantMask,
+    pub out_constant_mask: ConstantMask,
+    pub in_connected_mask: ConnectedMask,
+    pub out_connected_mask: ConnectedMask,
+    pub proc_buffers: ProcBuffers<'a, 'b>,
+    pub bypass_declick_buffer: &'a mut SequentialBuffer<f32>,
+}
+
 /// # Safety
 ///
-/// - `buffers_ptr` must be valid for reads and writes for all buffer indexes
+/// - `buffers_ptr` must be valid for reads and writes for all buffer indices
 ///   referenced by `inserted_sum`, each spanning `max_block_frames` elements.
 /// - `frames` must be less than or equal to `max_block_frames`.
 /// - The buffer regions referenced by `inserted_sum` must not alias.
@@ -674,7 +818,8 @@ unsafe fn sum_inputs(
 ) {
     let mut all_buffers_silent = true;
 
-    // SAFETY: Buffer indexes are guaranteed non-overlapping by the allocator.
+    // SAFETY: Buffer indices are guaranteed non-overlapping by the buffer allocator,
+    // and the buffer indices are guaranteed to be in bounds by the buffer allocator.
     let out_slice = unsafe {
         core::slice::from_raw_parts_mut(
             buffers_ptr.add(inserted_sum.output_buffer.buffer_index * max_block_frames),
@@ -687,7 +832,9 @@ unsafe fn sum_inputs(
             out_slice.fill(0.0);
         }
     } else {
-        // SAFETY: Input and output buffer indexes are guaranteed distinct by the allocator.
+        // SAFETY: Input and output buffer indices are guaranteed distinct by the
+        // buffer allocator, and the buffer indices are guaranteed to be in bounds
+        // by the buffer allocator.
         let in_slice = unsafe {
             core::slice::from_raw_parts_mut(
                 buffers_ptr.add(inserted_sum.input_buffers[0].buffer_index * max_block_frames),
@@ -707,8 +854,9 @@ unsafe fn sum_inputs(
 
         all_buffers_silent = false;
 
-        // SAFETY: Input buffer indexes are guaranteed distinct from the output buffer
-        // index by the allocator.
+        // SAFETY: Input buffer indices are guaranteed distinct from the output buffer
+        // index by the buffer allocator, and the buffer indices are guaranteed to be
+        // in bounds by the buffer allocator.
         let in_slice = unsafe {
             core::slice::from_raw_parts_mut(
                 buffers_ptr.add(buf_id.buffer_index * max_block_frames),
@@ -737,16 +885,16 @@ fn flag_mut(buffer_flags: &mut [BufferFlags], buffer_index: usize) -> &mut Buffe
 
 #[cfg(test)]
 mod tests {
+    use crate::{
+        FirewheelConfig,
+        graph::{
+            AudioGraph, EdgeID,
+            dummy_node::{DummyNode, DummyNodeConfig},
+        },
+    };
     use bevy_platform::collections::HashSet;
     use firewheel_core::channel_config::{ChannelConfig, ChannelCount};
-
-    use crate::{
-        graph::{
-            dummy_node::{DummyNode, DummyNodeConfig},
-            AudioGraph, EdgeID,
-        },
-        FirewheelConfig,
-    };
+    use firewheel_core::node::NodeError;
 
     use super::*;
 
@@ -766,7 +914,9 @@ mod tests {
         let node0 = graph.graph_in_node();
         let node1 = graph.graph_out_node();
 
-        let edge0 = graph.connect(node0, node1, &[(0, 0)], false).unwrap()[0];
+        let edge0 = graph
+            .connect(node0, node1, &[(0, 0)], false, false)
+            .unwrap()[0];
 
         let schedule = graph.compile_internal(128).unwrap();
 
@@ -775,6 +925,7 @@ mod tests {
 
         assert_eq!(schedule.schedule.len(), 2);
         assert!(schedule.buffers.len() > 0);
+        assert!(schedule.bypass_declick_buffer.num_channels().get() >= 1);
 
         // First node must be node 0
         assert_eq!(schedule.schedule[0].id, node0);
@@ -809,26 +960,44 @@ mod tests {
         });
 
         let node0 = graph.graph_in_node();
-        let node1 = add_dummy_node(&mut graph, (1, 2));
-        let node2 = add_dummy_node(&mut graph, (1, 1));
-        let node3 = add_dummy_node(&mut graph, (2, 2));
-        let node4 = add_dummy_node(&mut graph, (2, 2));
-        let node5 = add_dummy_node(&mut graph, (5, 2));
+        let node1 = add_dummy_node(&mut graph, (1, 2)).unwrap();
+        let node2 = add_dummy_node(&mut graph, (1, 1)).unwrap();
+        let node3 = add_dummy_node(&mut graph, (2, 2)).unwrap();
+        let node4 = add_dummy_node(&mut graph, (2, 2)).unwrap();
+        let node5 = add_dummy_node(&mut graph, (5, 2)).unwrap();
         let node6 = graph.graph_out_node();
 
-        let edge0 = graph.connect(node0, node1, &[(0, 0)], false).unwrap()[0];
-        let edge1 = graph.connect(node0, node2, &[(1, 0)], false).unwrap()[0];
-        let edge2 = graph.connect(node1, node3, &[(0, 0)], false).unwrap()[0];
-        let edge3 = graph.connect(node1, node4, &[(1, 1)], false).unwrap()[0];
-        let edge4 = graph.connect(node3, node5, &[(0, 0)], false).unwrap()[0];
-        let edge5 = graph.connect(node3, node5, &[(1, 1)], false).unwrap()[0];
-        let edge6 = graph.connect(node4, node5, &[(0, 2)], false).unwrap()[0];
-        let edge7 = graph.connect(node4, node5, &[(1, 3)], false).unwrap()[0];
-        let edge8 = graph.connect(node2, node5, &[(0, 4)], false).unwrap()[0];
+        let edge0 = graph
+            .connect(node0, node1, &[(0, 0)], false, false)
+            .unwrap()[0];
+        let edge1 = graph
+            .connect(node0, node2, &[(1, 0)], false, false)
+            .unwrap()[0];
+        let edge2 = graph
+            .connect(node1, node3, &[(0, 0)], false, false)
+            .unwrap()[0];
+        let edge3 = graph
+            .connect(node1, node4, &[(1, 1)], false, false)
+            .unwrap()[0];
+        let edge4 = graph
+            .connect(node3, node5, &[(0, 0)], false, false)
+            .unwrap()[0];
+        let edge5 = graph
+            .connect(node3, node5, &[(1, 1)], false, false)
+            .unwrap()[0];
+        let edge6 = graph
+            .connect(node4, node5, &[(0, 2)], false, false)
+            .unwrap()[0];
+        let edge7 = graph
+            .connect(node4, node5, &[(1, 3)], false, false)
+            .unwrap()[0];
+        let edge8 = graph
+            .connect(node2, node5, &[(0, 4)], false, false)
+            .unwrap()[0];
 
         // Test adding multiple edges at once.
         let edges = graph
-            .connect(node5, node6, &[(0, 0), (1, 1)], false)
+            .connect(node5, node6, &[(0, 0), (1, 1)], false, false)
             .unwrap();
         let edge9 = edges[0];
         let edge10 = edges[1];
@@ -838,6 +1007,7 @@ mod tests {
         #[cfg(feature = "std")]
         dbg!(&schedule);
 
+        assert!(schedule.bypass_declick_buffer.num_channels().get() >= 2);
         assert_eq!(schedule.schedule.len(), 7);
         // Node 5 needs at-least 7 buffers
         assert!(schedule.buffers.len() > 6);
@@ -904,28 +1074,47 @@ mod tests {
         });
 
         let node0 = graph.graph_in_node();
-        let node1 = add_dummy_node(&mut graph, (1, 1));
-        let node2 = add_dummy_node(&mut graph, (2, 2));
-        let node3 = add_dummy_node(&mut graph, (2, 2));
-        let node4 = add_dummy_node(&mut graph, (5, 4));
+        let node1 = add_dummy_node(&mut graph, (1, 1)).unwrap();
+        let node2 = add_dummy_node(&mut graph, (2, 2)).unwrap();
+        let node3 = add_dummy_node(&mut graph, (2, 2)).unwrap();
+        let node4 = add_dummy_node(&mut graph, (5, 4)).unwrap();
         let node5 = graph.graph_out_node();
-        let node6 = add_dummy_node(&mut graph, (1, 1));
+        let node6 = add_dummy_node(&mut graph, (1, 1)).unwrap();
 
-        let edge0 = graph.connect(node0, node2, &[(0, 0)], false).unwrap()[0];
-        let edge1 = graph.connect(node0, node3, &[(0, 1)], false).unwrap()[0];
-        let edge2 = graph.connect(node2, node4, &[(0, 0)], false).unwrap()[0];
-        let edge3 = graph.connect(node3, node4, &[(1, 3)], false).unwrap()[0];
-        let edge4 = graph.connect(node1, node3, &[(0, 1)], false).unwrap()[0];
-        let edge5 = graph.connect(node1, node4, &[(0, 4)], false).unwrap()[0];
-        let edge6 = graph.connect(node1, node3, &[(0, 0)], false).unwrap()[0];
-        let edge7 = graph.connect(node4, node5, &[(0, 0)], false).unwrap()[0];
-        let edge8 = graph.connect(node4, node6, &[(2, 0)], false).unwrap()[0];
+        let edge0 = graph
+            .connect(node0, node2, &[(0, 0)], false, false)
+            .unwrap()[0];
+        let edge1 = graph
+            .connect(node0, node3, &[(0, 1)], false, false)
+            .unwrap()[0];
+        let edge2 = graph
+            .connect(node2, node4, &[(0, 0)], false, false)
+            .unwrap()[0];
+        let edge3 = graph
+            .connect(node3, node4, &[(1, 3)], false, false)
+            .unwrap()[0];
+        let edge4 = graph
+            .connect(node1, node3, &[(0, 1)], false, false)
+            .unwrap()[0];
+        let edge5 = graph
+            .connect(node1, node4, &[(0, 4)], false, false)
+            .unwrap()[0];
+        let edge6 = graph
+            .connect(node1, node3, &[(0, 0)], false, false)
+            .unwrap()[0];
+        let edge7 = graph
+            .connect(node4, node5, &[(0, 0)], false, false)
+            .unwrap()[0];
+        let edge8 = graph
+            .connect(node4, node6, &[(2, 0)], false, false)
+            .unwrap()[0];
 
         let schedule = graph.compile_internal(128).unwrap();
 
         #[cfg(feature = "std")]
         dbg!(&schedule);
 
+        assert!(schedule.bypass_declick_buffer.num_channels().get() >= 1);
         assert_eq!(schedule.schedule.len(), 7);
         // Node 4 needs at-least 8 buffers
         assert!(schedule.buffers.len() > 7);
@@ -967,7 +1156,10 @@ mod tests {
         verify_node(node6, &[false], 0, &schedule, &graph);
     }
 
-    fn add_dummy_node(graph: &mut AudioGraph, channel_config: impl Into<ChannelConfig>) -> NodeID {
+    fn add_dummy_node(
+        graph: &mut AudioGraph,
+        channel_config: impl Into<ChannelConfig>,
+    ) -> Result<NodeID, NodeError> {
         graph.add_node(
             DummyNode,
             Some(DummyNodeConfig {
@@ -989,12 +1181,18 @@ mod tests {
         let num_inputs = node.info.channel_config.num_inputs.get() as usize;
         let num_outputs = node.info.channel_config.num_outputs.get() as usize;
 
+        assert_eq!(in_ports_that_should_clear.len(), num_inputs);
         assert_eq!(scheduled_node.id, node_id);
-        assert_eq!(scheduled_node.input_buffers.len(), num_inputs);
         assert_eq!(scheduled_node.output_buffers.len(), num_outputs);
         assert_eq!(scheduled_node.sum_inputs.len(), num_sum_ins);
+        assert_eq!(scheduled_node.input_buffers.len(), num_inputs);
 
-        assert_eq!(in_ports_that_should_clear.len(), num_inputs);
+        if node.info.in_place_buffers {
+            assert!(scheduled_node.node_wants_in_place_buffers);
+        } else {
+            assert!(!scheduled_node.node_wants_in_place_buffers);
+            assert!(!scheduled_node.is_in_place_buffers);
+        }
 
         for (buffer, should_clear) in scheduled_node
             .input_buffers
@@ -1020,7 +1218,25 @@ mod tests {
             assert!(buffer_alias_check.insert(buffer.buffer_index));
         }
 
-        for buffer in scheduled_node.output_buffers.iter() {
+        let skip = if scheduled_node.is_in_place_buffers {
+            // The output buffers should be the same as the input buffers.
+            for (in_buf, out_buf) in scheduled_node
+                .input_buffers
+                .iter()
+                .zip(scheduled_node.output_buffers.iter())
+            {
+                assert_eq!(in_buf.buffer_index, out_buf.buffer_index);
+            }
+
+            scheduled_node
+                .output_buffers
+                .len()
+                .saturating_sub(scheduled_node.input_buffers.len())
+        } else {
+            0
+        };
+
+        for buffer in scheduled_node.output_buffers.iter().skip(skip) {
             assert!(buffer_alias_check.insert(buffer.buffer_index));
         }
     }
@@ -1083,24 +1299,32 @@ mod tests {
             ..Default::default()
         });
 
-        let node1 = add_dummy_node(&mut graph, (1, 1));
-        let node2 = add_dummy_node(&mut graph, (2, 1));
-        let node3 = add_dummy_node(&mut graph, (1, 1));
+        let node1 = add_dummy_node(&mut graph, (1, 1)).unwrap();
+        let node2 = add_dummy_node(&mut graph, (2, 1)).unwrap();
+        let node3 = add_dummy_node(&mut graph, (1, 1)).unwrap();
 
         // A zero input/output node shouldn't cause a cycle to be detected.
         let _node4 = add_dummy_node(&mut graph, (0, 0));
 
-        graph.connect(node1, node2, &[(0, 0)], false).unwrap();
-        graph.connect(node2, node3, &[(0, 0)], false).unwrap();
-        let edge3 = graph.connect(node3, node1, &[(0, 0)], false).unwrap()[0];
+        graph
+            .connect(node1, node2, &[(0, 0)], false, false)
+            .unwrap();
+        graph
+            .connect(node2, node3, &[(0, 0)], false, false)
+            .unwrap();
+        let edge3 = graph
+            .connect(node3, node1, &[(0, 0)], false, false)
+            .unwrap()[0];
 
         assert!(graph.cycle_detected());
 
-        graph.disconnect_by_edge_id(edge3);
+        graph.disconnect_by_edge_id(edge3, false);
 
         assert!(!graph.cycle_detected());
 
-        graph.connect(node3, node2, &[(0, 1)], false).unwrap();
+        graph
+            .connect(node3, node2, &[(0, 1)], false, false)
+            .unwrap();
 
         assert!(graph.cycle_detected());
     }

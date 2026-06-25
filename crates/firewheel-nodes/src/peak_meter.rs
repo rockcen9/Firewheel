@@ -2,12 +2,13 @@
 use num_traits::Float;
 
 use bevy_platform::sync::atomic::Ordering;
+use firewheel_core::node::NodeError;
 use firewheel_core::{
     atomic_float::AtomicF32,
     channel_config::{ChannelConfig, ChannelCount},
     collector::ArcGc,
     diff::{Diff, Patch},
-    dsp::volume::{amp_to_db, DbMeterNormalizer},
+    dsp::volume::{DbMeterNormalizer, amp_to_db},
     event::ProcEvents,
     node::{
         AudioNode, AudioNodeInfo, AudioNodeProcessor, ConstructProcessorContext, EmptyConfig,
@@ -197,20 +198,16 @@ impl<const NUM_CHANNELS: usize> PeakMeterState<NUM_CHANNELS> {
 
     /// Get the latest peak values for each channel in decibels.
     ///
-    /// * `db_epsilon` - If a peak value is less than or equal to this value, then it
-    /// will be clamped to `f32::NEG_INFINITY` (silence). (You can use
-    /// [firewheel_core::dsp::volume::DEFAULT_DB_EPSILON].)
+    /// * `min_db` - If a peak value is less than or equal to this value, then it
+    ///   will be clamped to `f32::NEG_INFINITY` (silence). (You can use
+    ///   [firewheel_core::dsp::volume::DEFAULT_MIN_DB].)
     ///
     /// If the node is currently disabled, then this will return a value
     /// of `f32::NEG_INFINITY` (silence) for all channels.
-    pub fn peak_gain_db(&self, db_epsilon: f32) -> [f32; NUM_CHANNELS] {
+    pub fn peak_gain_db(&self, min_db: f32) -> [f32; NUM_CHANNELS] {
         core::array::from_fn(|i| {
             let db = amp_to_db(self.shared_state.peak_gains[i].load(Ordering::Relaxed));
-            if db <= db_epsilon {
-                f32::NEG_INFINITY
-            } else {
-                db
-            }
+            if db <= min_db { f32::NEG_INFINITY } else { db }
         })
     }
 }
@@ -218,29 +215,29 @@ impl<const NUM_CHANNELS: usize> PeakMeterState<NUM_CHANNELS> {
 impl<const NUM_CHANNELS: usize> AudioNode for PeakMeterNode<NUM_CHANNELS> {
     type Configuration = EmptyConfig;
 
-    fn info(&self, _config: &Self::Configuration) -> AudioNodeInfo {
-        AudioNodeInfo::new()
+    fn info(&self, _config: &Self::Configuration) -> Result<AudioNodeInfo, NodeError> {
+        Ok(AudioNodeInfo::new()
             .debug_name("peak_meter")
             .channel_config(ChannelConfig {
                 num_inputs: ChannelCount::new(NUM_CHANNELS as u32).unwrap(),
                 num_outputs: ChannelCount::new(NUM_CHANNELS as u32).unwrap(),
             })
-            .custom_state(PeakMeterState::<NUM_CHANNELS>::new())
+            .custom_state(PeakMeterState::<NUM_CHANNELS>::new()))
     }
 
     fn construct_processor(
         &self,
         _config: &Self::Configuration,
         cx: ConstructProcessorContext,
-    ) -> impl AudioNodeProcessor {
-        Processor {
-            params: self.clone(),
+    ) -> Result<impl AudioNodeProcessor, NodeError> {
+        Ok(Processor {
+            params: *self,
             shared_state: ArcGc::clone(
                 &cx.custom_state::<PeakMeterState<NUM_CHANNELS>>()
                     .unwrap()
                     .shared_state,
             ),
-        }
+        })
     }
 }
 
@@ -253,14 +250,16 @@ struct Processor<const NUM_CHANNELS: usize> {
     shared_state: ArcGc<SharedState<NUM_CHANNELS>>,
 }
 
+impl<const NUM_CHANNELS: usize> Processor<NUM_CHANNELS> {
+    fn reset(&mut self) {
+        for ch in self.shared_state.peak_gains.iter() {
+            ch.store(0.0, Ordering::Relaxed);
+        }
+    }
+}
+
 impl<const NUM_CHANNELS: usize> AudioNodeProcessor for Processor<NUM_CHANNELS> {
-    fn process(
-        &mut self,
-        info: &ProcInfo,
-        buffers: ProcBuffers,
-        events: &mut ProcEvents,
-        _extra: &mut ProcExtra,
-    ) -> ProcessStatus {
+    fn events(&mut self, _info: &ProcInfo, events: &mut ProcEvents, _extra: &mut ProcExtra) {
         let was_enabled = self.params.enabled;
 
         for patch in events.drain_patches::<PeakMeterNode<NUM_CHANNELS>>() {
@@ -268,11 +267,20 @@ impl<const NUM_CHANNELS: usize> AudioNodeProcessor for Processor<NUM_CHANNELS> {
         }
 
         if was_enabled && !self.params.enabled {
-            for ch in self.shared_state.peak_gains.iter() {
-                ch.store(0.0, Ordering::Relaxed);
-            }
+            self.reset();
         }
+    }
 
+    fn bypassed(&mut self, _bypassed: bool) {
+        self.reset();
+    }
+
+    fn process(
+        &mut self,
+        info: &ProcInfo,
+        buffers: ProcBuffers,
+        _extra: &mut ProcExtra,
+    ) -> ProcessStatus {
         if !self.params.enabled {
             return ProcessStatus::Bypass;
         }

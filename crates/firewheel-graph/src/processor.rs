@@ -1,6 +1,7 @@
+use audioadapter::{Adapter, AdapterMut};
 use bevy_platform::sync::{
-    atomic::{AtomicBool, Ordering},
     Arc,
+    atomic::{AtomicBool, Ordering},
 };
 use core::num::NonZeroU32;
 use ringbuf::traits::Producer;
@@ -9,23 +10,30 @@ use thunderdome::Arena;
 #[cfg(not(feature = "std"))]
 use bevy_platform::prelude::{Box, Vec};
 
-#[cfg(feature = "scheduled_events")]
 use bevy_platform::time::Instant;
 
 use firewheel_core::{
+    StreamInfo,
     clock::InstantSamples,
-    dsp::{buffer::ChannelBuffer, declick::DeclickValues},
+    dsp::{
+        buffer::ConstSequentialBuffer,
+        declick::{DeclickValues, Declicker},
+    },
     event::{NodeEvent, ProcEventsIndex},
     node::{AudioNodeProcessor, ProcExtra},
-    StreamInfo,
 };
 
 use crate::{
     backend::BackendProcessInfo,
-    context::ProcessorChannel,
+    context::{FirewheelBitFlags, ProcessorChannel},
     graph::ScheduleHeapData,
-    processor::event_scheduler::{EventScheduler, NodeEventSchedulerData},
+    processor::{
+        event_scheduler::{EventScheduler, NodeEventSchedulerData},
+        profiling::ProfilerTx,
+    },
 };
+
+pub use profiling::ProfilingData;
 
 #[cfg(feature = "scheduled_events")]
 use crate::context::ClearScheduledEventsType;
@@ -40,6 +48,7 @@ use firewheel_core::clock::{InstantMusical, TransportState};
 mod event_scheduler;
 mod handle_messages;
 mod process;
+pub(crate) mod profiling;
 
 #[cfg(feature = "musical_transport")]
 mod transport;
@@ -71,18 +80,18 @@ impl FirewheelProcessor {
         }
     }
 
-    pub fn process_interleaved(
+    pub fn process(
         &mut self,
-        input: &[f32],
-        output: &mut [f32],
+        input: &dyn Adapter<'_, f32>,
+        output: &mut dyn AdapterMut<'_, f32>,
         info: BackendProcessInfo,
     ) {
         self.poll_drop_flag();
 
         if let Some(inner) = &mut self.inner {
-            inner.process_interleaved(input, output, info);
+            inner.process(input, output, info);
         } else {
-            output.fill(0.0);
+            output.fill_frames_with(0, info.frames, &0.0);
         }
     }
 
@@ -126,11 +135,17 @@ pub(crate) struct FirewheelProcessorInner {
     clock_samples: InstantSamples,
     #[cfg(feature = "scheduled_events")]
     shared_clock_input: triple_buffer::Input<SharedClock>,
+    profiler_tx: ProfilerTx,
 
     #[cfg(feature = "musical_transport")]
     proc_transport_state: ProcTransportState,
 
-    hard_clip_outputs: bool,
+    flags: FirewheelBitFlags,
+    shared_flags: Arc<SharedFlags>,
+    clamp_graph_inputs_below_amp: Option<f32>,
+
+    last_input_overflow_log_instant: Option<Instant>,
+    last_output_underflow_log_instant: Option<Instant>,
 
     pub(crate) extra: ProcExtra,
 
@@ -138,29 +153,46 @@ pub(crate) struct FirewheelProcessorInner {
     /// main thread know that it shouldn't try spawning a new audio stream
     /// with the shared `Arc<AtomicRefCell<FirewheelProcessorInner>>` object.
     pub(crate) poisoned: bool,
-    debug_force_clear_buffers: bool,
+}
+
+pub(crate) struct FirewheelProcessorConfig {
+    pub flags: FirewheelBitFlags,
+    pub immediate_event_buffer_capacity: usize,
+    pub buffer_out_of_space_mode: BufferOutOfSpaceMode,
+    pub clamp_graph_inputs_below_amp: Option<f32>,
+    pub node_event_buffer_capacity: usize,
+    #[cfg(feature = "scheduled_events")]
+    pub scheduled_event_buffer_capacity: usize,
 }
 
 impl FirewheelProcessorInner {
     /// Note, this method gets called on the main thread, not the audio thread.
     pub(crate) fn new(
+        config: FirewheelProcessorConfig,
         proc_channel: ProcessorChannel,
-        immediate_event_buffer_capacity: usize,
-        #[cfg(feature = "scheduled_events")] scheduled_event_buffer_capacity: usize,
-        node_event_buffer_capacity: usize,
         stream_info: &StreamInfo,
-        hard_clip_outputs: bool,
-        buffer_out_of_space_mode: BufferOutOfSpaceMode,
-        debug_force_clear_buffers: bool,
     ) -> Self {
+        let FirewheelProcessorConfig {
+            flags,
+            immediate_event_buffer_capacity,
+            buffer_out_of_space_mode,
+            clamp_graph_inputs_below_amp,
+            node_event_buffer_capacity,
+            #[cfg(feature = "scheduled_events")]
+            scheduled_event_buffer_capacity,
+        } = config;
+
         let ProcessorChannel {
+            shared_flags,
             from_context_rx,
             to_context_tx,
-            #[cfg(feature = "scheduled_events")]
-            shared_clock_input,
             logger,
             store,
+            profiler_tx,
+            #[cfg(feature = "scheduled_events")]
+            shared_clock_input,
         } = proc_channel;
+
         Self {
             nodes: Arena::new(),
             schedule_data: None,
@@ -179,17 +211,23 @@ impl FirewheelProcessorInner {
             clock_samples: InstantSamples(0),
             #[cfg(feature = "scheduled_events")]
             shared_clock_input,
+            profiler_tx,
             #[cfg(feature = "musical_transport")]
             proc_transport_state: ProcTransportState::new(),
-            hard_clip_outputs,
+            flags,
+            shared_flags,
+            clamp_graph_inputs_below_amp,
+            last_input_overflow_log_instant: None,
+            last_output_underflow_log_instant: None,
             extra: ProcExtra {
-                scratch_buffers: ChannelBuffer::new(stream_info.max_block_frames.get() as usize),
+                scratch_buffers: ConstSequentialBuffer::new(
+                    stream_info.max_block_frames.get() as usize
+                ),
                 declick_values: DeclickValues::new(stream_info.declick_frames),
                 logger,
                 store,
             },
             poisoned: false,
-            debug_force_clear_buffers,
         }
     }
 }
@@ -197,6 +235,10 @@ impl FirewheelProcessorInner {
 pub(crate) struct NodeEntry {
     pub processor: Box<dyn AudioNodeProcessor>,
     pub prev_output_was_silent: bool,
+    pub bypass_declick: Declicker,
+    pub is_bypassed: bool,
+    pub is_first_process: bool,
+    pub in_place_buffers: bool,
 
     event_data: NodeEventSchedulerData,
 }
@@ -204,20 +246,21 @@ pub(crate) struct NodeEntry {
 pub(crate) enum ContextToProcessorMsg {
     EventGroup(Vec<NodeEvent>),
     NewSchedule(Box<ScheduleHeapData>),
-    HardClipOutputs(bool),
+    SetFlags(FirewheelBitFlags),
     #[cfg(feature = "musical_transport")]
     SetTransportState(Box<TransportState>),
     #[cfg(feature = "scheduled_events")]
     ClearScheduledEvents(SmallVec<[ClearScheduledEventsEvent; 1]>),
 }
 
+#[allow(clippy::enum_variant_names)]
 pub(crate) enum ProcessorToContextMsg {
-    ReturnEventGroup(Vec<NodeEvent>),
-    ReturnSchedule(Box<ScheduleHeapData>),
+    DropEventGroup(Vec<NodeEvent>),
+    DropSchedule(Box<ScheduleHeapData>),
     #[cfg(feature = "musical_transport")]
-    ReturnTransportState(Box<TransportState>),
+    DropTransportState(Box<TransportState>),
     #[cfg(feature = "scheduled_events")]
-    ReturnClearScheduledEvents(SmallVec<[ClearScheduledEventsEvent; 1]>),
+    DropClearScheduledEvents(SmallVec<[ClearScheduledEventsEvent; 1]>),
 }
 
 #[cfg(feature = "scheduled_events")]
@@ -276,4 +319,9 @@ pub enum BufferOutOfSpaceMode {
     ///
     /// (Not generally recommended, but the option is here if you want it.)
     DropEvents,
+}
+
+#[derive(Default)]
+pub(crate) struct SharedFlags {
+    pub clipping_occurred: AtomicBool,
 }

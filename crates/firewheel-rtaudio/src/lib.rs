@@ -1,14 +1,19 @@
+use audioadapter_buffers::direct::InterleavedSlice;
 use bevy_platform::sync::{Mutex, OnceLock};
 use core::{num::NonZeroU32, time::Duration};
 use firewheel_core::node::StreamStatus;
 use firewheel_graph::{
+    ActivateInfo, FirewheelContext,
     backend::BackendProcessInfo,
     error::{ActivateError, CompileGraphError},
     processor::FirewheelProcessor,
-    ActivateInfo, FirewheelContext,
 };
 use rtaudio::{Api, RtAudioError, StreamConfig};
-use std::sync::mpsc;
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+    mpsc,
+};
 
 pub use rtaudio;
 
@@ -37,6 +42,7 @@ pub struct RtAudioConfig {
 /// The audio stream is automatically stopped when this struct is dropped.
 pub struct RtAudioStream {
     stream_handle: rtaudio::StreamHandle,
+    is_running: Arc<AtomicBool>,
 }
 
 impl RtAudioStream {
@@ -74,6 +80,10 @@ impl RtAudioStream {
         let info = stream_handle.info();
         let success_msg = format!("Successfully started audio stream: {:?}", &info);
 
+        let process_to_playback_delay = info.latency.map(|latency_frames| {
+            Duration::from_secs_f64(latency_frames as f64 / info.sample_rate as f64)
+        });
+
         let activate_info = ActivateInfo {
             sample_rate: NonZeroU32::new(info.sample_rate).unwrap(),
             max_block_frames: NonZeroU32::new(info.max_frames as u32).unwrap(),
@@ -84,7 +94,14 @@ impl RtAudioStream {
 
         let processor = cx.activate(activate_info)?;
 
-        let mut cb = DataCallback::new(processor, info.sample_rate);
+        let is_running = Arc::new(AtomicBool::new(true));
+
+        let mut cb = DataCallback::new(
+            processor,
+            info.sample_rate,
+            process_to_playback_delay,
+            Arc::clone(&is_running),
+        );
 
         stream_handle.start(
             move |buffers: rtaudio::Buffers<'_>,
@@ -96,34 +113,43 @@ impl RtAudioStream {
 
         info!("{}", &success_msg);
 
-        Ok(Self { stream_handle })
+        Ok(Self {
+            stream_handle,
+            is_running,
+        })
     }
 
-    /// Check if a stream error has occured. If one has, then this [`RtAudioStream`]
-    /// instance should be dropped.
+    /// Poll the status of the audio stream and log any errors/warnings that have occurred.
     ///
-    /// This must be called periodically (i.e. once every frame).
-    pub fn poll_status(&mut self) -> Result<(), RtAudioError> {
+    /// Note, if an error is returned, it doesn't always mean that the stream has stopped.
+    /// Instead, use [`RtAudioStream::is_running()`] to check if the stream is still running.
+    pub fn poll_status(&mut self) -> Vec<RtAudioError> {
         let cb = ERROR_CB_SINGLETON.get_or_init(|| Mutex::new(ErrorCallbackSingleton::new()));
 
-        let errors: Vec<RtAudioError> = match cb.lock() {
+        match cb.lock() {
             Ok(cb_lock) => cb_lock.from_err_rx.try_iter().collect(),
             Err(e) => {
                 panic!("Failed to acquire RtAudio error callback lock: {}", e);
             }
-        };
-
-        if !errors.is_empty() {
-            if errors.len() > 1 {
-                for e in errors.iter() {
-                    error!("RtAudio stream error: {}", e);
-                }
-            }
-
-            Err(errors.last().unwrap().clone())
-        } else {
-            Ok(())
         }
+    }
+
+    /// Same as [`RtAudioStream::poll_status`], but automatically logs all of the errors/
+    /// warnings to the log output.
+    #[cfg(any(feature = "log", feature = "tracing"))]
+    pub fn log_status(&mut self) {
+        for e in self.poll_status() {
+            error!("Audio stream error occurred: {}", e);
+        }
+    }
+
+    /// Returns `true` if the audio stream is currently running.
+    ///
+    /// Returns `false` if the audio stream has stopped unexpectedly (i.e. an audio device
+    /// was disconnected). When this happens, this `RtAudioStream` instance should be dropped,
+    /// and a new one created.
+    pub fn is_running(&self) -> bool {
+        self.is_running.load(Ordering::Relaxed)
     }
 
     /// Information about the running audio stream
@@ -132,18 +158,35 @@ impl RtAudioStream {
     }
 }
 
+impl Drop for RtAudioStream {
+    fn drop(&mut self) {
+        // Make sure any remaining errors/warnings get logged.
+        #[cfg(any(feature = "log", feature = "tracing"))]
+        self.log_status();
+    }
+}
+
 struct DataCallback {
     processor: FirewheelProcessor,
     next_predicted_stream_time: Option<f64>,
     sample_rate_recip: f64,
+    process_to_playback_delay: Option<Duration>,
+    is_running: Arc<AtomicBool>,
 }
 
 impl DataCallback {
-    fn new(processor: FirewheelProcessor, sample_rate: u32) -> Self {
+    fn new(
+        processor: FirewheelProcessor,
+        sample_rate: u32,
+        process_to_playback_delay: Option<Duration>,
+        is_running: Arc<AtomicBool>,
+    ) -> Self {
         Self {
             processor,
             next_predicted_stream_time: None,
             sample_rate_recip: (sample_rate as f64).recip(),
+            process_to_playback_delay,
+            is_running,
         }
     }
 
@@ -157,13 +200,10 @@ impl DataCallback {
             unreachable!()
         };
 
-        let frames = if info.out_channels > 0 {
-            output.len() / info.out_channels
-        } else if info.in_channels > 0 {
-            input.len() / info.in_channels
-        } else {
-            0
-        };
+        let frames = output
+            .len()
+            .checked_div(info.out_channels)
+            .unwrap_or_else(|| input.len().checked_div(info.in_channels).unwrap_or(0));
 
         let mut output_stream_status = StreamStatus::empty();
         let mut input_stream_status = StreamStatus::empty();
@@ -175,31 +215,36 @@ impl DataCallback {
         }
 
         let mut dropped_frames = 0;
-        if status.contains(rtaudio::StreamStatus::OUTPUT_UNDERFLOW) {
-            if let Some(next_predicted_stream_time) = self.next_predicted_stream_time {
-                dropped_frames = ((info.stream_time - next_predicted_stream_time)
-                    * info.sample_rate as f64)
-                    .round()
-                    .max(0.0) as u32
-            }
+        if status.contains(rtaudio::StreamStatus::OUTPUT_UNDERFLOW)
+            && let Some(next_predicted_stream_time) = self.next_predicted_stream_time
+        {
+            dropped_frames = ((info.stream_time - next_predicted_stream_time)
+                * info.sample_rate as f64)
+                .round()
+                .max(0.0) as u32
         }
         self.next_predicted_stream_time =
             Some(info.stream_time + (frames as f64 * self.sample_rate_recip));
 
-        self.processor.process_interleaved(
-            input,
-            output,
+        self.processor.process(
+            &InterleavedSlice::new(input, info.in_channels, frames).unwrap(),
+            &mut InterleavedSlice::new_mut(output, info.out_channels, frames).unwrap(),
             BackendProcessInfo {
-                num_in_channels: info.in_channels,
-                num_out_channels: info.out_channels,
                 frames,
                 process_timestamp: None,
                 duration_since_stream_start: Duration::from_secs_f64(info.stream_time),
                 input_stream_status,
                 output_stream_status,
                 dropped_frames,
+                process_to_playback_delay: self.process_to_playback_delay,
             },
         );
+    }
+}
+
+impl Drop for DataCallback {
+    fn drop(&mut self) {
+        self.is_running.store(false, Ordering::Relaxed);
     }
 }
 
@@ -215,7 +260,9 @@ impl ErrorCallbackSingleton {
 
         rtaudio::set_error_callback(move |e| {
             if let Err(e) = to_cb_tx.send(e) {
-                error!("Failed to send error to Firewheel audio callback: {}", e);
+                // Make sure the error gets logged even if the handle has been dropped.
+                #[cfg(any(feature = "log", feature = "tracing"))]
+                error!("Audio stream error occurred: {}", e.0);
             }
         });
 
@@ -223,7 +270,7 @@ impl ErrorCallbackSingleton {
     }
 }
 
-/// An error occured while trying to start a CPAL audio stream.
+/// An error occurred while trying to start a CPAL audio stream.
 #[derive(Debug, thiserror::Error)]
 pub enum StartStreamError {
     /// The Firewheel context is already active. Either it has never been activated

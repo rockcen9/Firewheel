@@ -44,22 +44,23 @@ fn main() {
 
     loop {
         // Update the firewheel context.
-        // This must be called reguarly (i.e. once every frame).
+        // This must be called regularly (i.e. once every frame).
         if let Err(e) = cx.update() {
             tracing::error!("{:?}", &e);
         }
 
-        if let Err(e) = stream.poll_status() {
-            tracing::error!("{:?}", &e);
+        // Log any stream errors/warnings that have occurred.
+        stream.log_status();
 
-            // The stream has stopped unexpectedly (i.e the user has
-            // unplugged their headphones.)
-            //
-            // Typically you should start a new stream as soon as
-            // possible to resume processing (even if it's a dummy
-            // output device).
-            //
-            // In this example we just quit the application.
+        // The stream has stopped unexpectedly (i.e the user has
+        // unplugged their headphones.)
+        //
+        // Typically you should start a new stream as soon as
+        // possible to resume processing (even if it's a dummy
+        // output device).
+        //
+        // In this example we just quit the application.
+        if !stream.all_streams_ok() {
             break;
         }
 

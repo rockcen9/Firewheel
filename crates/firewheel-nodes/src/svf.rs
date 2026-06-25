@@ -1,17 +1,18 @@
 use core::ops::Range;
 
+use firewheel_core::node::NodeError;
 use firewheel_core::{
+    StreamInfo,
     channel_config::{ChannelConfig, ChannelCount},
     diff::{Diff, Patch},
     dsp::{
         coeff_update::{CoeffUpdateFactor, CoeffUpdateMask},
-        declick::{DeclickFadeCurve, Declicker},
         filter::{
             butterworth::Q_BUTTERWORTH_ORD2,
             smoothing_filter::DEFAULT_SMOOTH_SECONDS,
             svf::{SvfCoeff, SvfCoeffSimd, SvfStateSimd},
         },
-        volume::{db_to_amp, Volume},
+        volume::{Volume, db_to_amp},
     },
     event::ProcEvents,
     node::{
@@ -19,7 +20,6 @@ use firewheel_core::{
         ProcExtra, ProcInfo, ProcStreamCtx, ProcessStatus,
     },
     param::smoother::{SmoothedParam, SmootherConfig},
-    StreamInfo,
 };
 
 pub const DEFAULT_Q: f32 = Q_BUTTERWORTH_ORD2;
@@ -130,12 +130,12 @@ pub struct SvfNode<const CHANNELS: usize = 2> {
     /// * [`SvfType::HighShelf`]
     /// * [`SvfType::Bell`]
     pub gain: Volume,
-    /// Whether or not this node is enabled.
-    pub enabled: bool,
 
     /// The time in seconds of the internal smoothing filter.
     ///
-    /// By default this is set to `0.015` (15ms).
+    /// By default this is set to `0.023` (23ms). This value is chosen to be
+    /// roughly equal to a typical block size of 1024 samples (23 ms) to
+    /// eliminate stair-stepping for most games.
     pub smooth_seconds: f32,
 
     /// An exponent representing the rate at which DSP coefficients are
@@ -148,7 +148,7 @@ pub struct SvfNode<const CHANNELS: usize = 2> {
     /// that will elapse between each update is calculated as
     /// `2^coeff_update_factor`.
     ///
-    /// By default this is set to `5`.
+    /// By default this is set to `4`.
     pub coeff_update_factor: CoeffUpdateFactor,
 }
 
@@ -159,9 +159,8 @@ impl<const CHANNELS: usize> Default for SvfNode<CHANNELS> {
             cutoff_hz: 1_000.0,
             q_factor: DEFAULT_Q,
             gain: Volume::Decibels(0.0),
-            enabled: true,
             smooth_seconds: DEFAULT_SMOOTH_SECONDS,
-            coeff_update_factor: CoeffUpdateFactor(5),
+            coeff_update_factor: CoeffUpdateFactor::default(),
         }
     }
 }
@@ -172,13 +171,12 @@ impl<const CHANNELS: usize> SvfNode<CHANNELS> {
     /// * `cutoff_hz` - The cutoff frequency in hertz in the range `[20.0, 20480.0]`
     /// * `q_factor` - The quality (q) factor
     /// * `enabled` - Whether or not this node is enabled
-    pub const fn from_lowpass(cutoff_hz: f32, q_factor: f32, enabled: bool) -> Self {
+    pub const fn from_lowpass(cutoff_hz: f32, q_factor: f32) -> Self {
         Self {
             filter_type: SvfType::Lowpass,
             cutoff_hz,
             q_factor,
             gain: Volume::UNITY_GAIN,
-            enabled,
             smooth_seconds: DEFAULT_SMOOTH_SECONDS,
             coeff_update_factor: CoeffUpdateFactor(5),
         }
@@ -189,13 +187,12 @@ impl<const CHANNELS: usize> SvfNode<CHANNELS> {
     /// * `cutoff_hz` - The cutoff frequency in hertz in the range `[20.0, 20480.0]`
     /// * `q_factor` - The quality (q) factor
     /// * `enabled` - Whether or not this node is enabled
-    pub const fn from_lowpass_x2(cutoff_hz: f32, q_factor: f32, enabled: bool) -> Self {
+    pub const fn from_lowpass_x2(cutoff_hz: f32, q_factor: f32) -> Self {
         Self {
             filter_type: SvfType::LowpassX2,
             cutoff_hz,
             q_factor,
             gain: Volume::UNITY_GAIN,
-            enabled,
             smooth_seconds: DEFAULT_SMOOTH_SECONDS,
             coeff_update_factor: CoeffUpdateFactor(5),
         }
@@ -206,13 +203,12 @@ impl<const CHANNELS: usize> SvfNode<CHANNELS> {
     /// * `cutoff_hz` - The cutoff frequency in hertz in the range `[20.0, 20480.0]`
     /// * `q_factor` - The quality (q) factor
     /// * `enabled` - Whether or not this node is enabled
-    pub const fn from_highpass(cutoff_hz: f32, q_factor: f32, enabled: bool) -> Self {
+    pub const fn from_highpass(cutoff_hz: f32, q_factor: f32) -> Self {
         Self {
             filter_type: SvfType::Highpass,
             cutoff_hz,
             q_factor,
             gain: Volume::UNITY_GAIN,
-            enabled,
             smooth_seconds: DEFAULT_SMOOTH_SECONDS,
             coeff_update_factor: CoeffUpdateFactor(5),
         }
@@ -223,13 +219,12 @@ impl<const CHANNELS: usize> SvfNode<CHANNELS> {
     /// * `cutoff_hz` - The cutoff frequency in hertz in the range `[20.0, 20480.0]`
     /// * `q_factor` - The quality (q) factor
     /// * `enabled` - Whether or not this node is enabled
-    pub const fn from_highpass_x2(cutoff_hz: f32, q_factor: f32, enabled: bool) -> Self {
+    pub const fn from_highpass_x2(cutoff_hz: f32, q_factor: f32) -> Self {
         Self {
             filter_type: SvfType::HighpassX2,
             cutoff_hz,
             q_factor,
             gain: Volume::UNITY_GAIN,
-            enabled,
             smooth_seconds: DEFAULT_SMOOTH_SECONDS,
             coeff_update_factor: CoeffUpdateFactor(5),
         }
@@ -240,13 +235,12 @@ impl<const CHANNELS: usize> SvfNode<CHANNELS> {
     /// * `cutoff_hz` - The cutoff frequency in hertz in the range `[20.0, 20480.0]`
     /// * `q_factor` - The quality (q) factor
     /// * `enabled` - Whether or not this node is enabled
-    pub const fn from_bandpass(cutoff_hz: f32, q_factor: f32, enabled: bool) -> Self {
+    pub const fn from_bandpass(cutoff_hz: f32, q_factor: f32) -> Self {
         Self {
             filter_type: SvfType::Bandpass,
             cutoff_hz,
             q_factor,
             gain: Volume::UNITY_GAIN,
-            enabled,
             smooth_seconds: DEFAULT_SMOOTH_SECONDS,
             coeff_update_factor: CoeffUpdateFactor(5),
         }
@@ -258,13 +252,12 @@ impl<const CHANNELS: usize> SvfNode<CHANNELS> {
     /// * `gain` - The filter gain
     /// * `q_factor` - The quality (q) factor
     /// * `enabled` - Whether or not this node is enabled
-    pub const fn from_lowshelf(cutoff_hz: f32, gain: Volume, q_factor: f32, enabled: bool) -> Self {
+    pub const fn from_lowshelf(cutoff_hz: f32, gain: Volume, q_factor: f32) -> Self {
         Self {
             filter_type: SvfType::LowShelf,
             cutoff_hz,
             q_factor,
             gain,
-            enabled,
             smooth_seconds: DEFAULT_SMOOTH_SECONDS,
             coeff_update_factor: CoeffUpdateFactor(5),
         }
@@ -276,18 +269,12 @@ impl<const CHANNELS: usize> SvfNode<CHANNELS> {
     /// * `gain` - The filter gain
     /// * `q_factor` - The quality (q) factor
     /// * `enabled` - Whether or not this node is enabled
-    pub const fn from_highshelf(
-        cutoff_hz: f32,
-        gain: Volume,
-        q_factor: f32,
-        enabled: bool,
-    ) -> Self {
+    pub const fn from_highshelf(cutoff_hz: f32, gain: Volume, q_factor: f32) -> Self {
         Self {
             filter_type: SvfType::HighShelf,
             cutoff_hz,
             q_factor,
             gain,
-            enabled,
             smooth_seconds: DEFAULT_SMOOTH_SECONDS,
             coeff_update_factor: CoeffUpdateFactor(5),
         }
@@ -299,13 +286,12 @@ impl<const CHANNELS: usize> SvfNode<CHANNELS> {
     /// * `gain` - The filter gain
     /// * `q_factor` - The quality (q) factor
     /// * `enabled` - Whether or not this node is enabled
-    pub const fn from_bell(cutoff_hz: f32, gain: Volume, q_factor: f32, enabled: bool) -> Self {
+    pub const fn from_bell(cutoff_hz: f32, gain: Volume, q_factor: f32) -> Self {
         Self {
             filter_type: SvfType::Bell,
             cutoff_hz,
             q_factor,
             gain,
-            enabled,
             smooth_seconds: DEFAULT_SMOOTH_SECONDS,
             coeff_update_factor: CoeffUpdateFactor(5),
         }
@@ -316,13 +302,12 @@ impl<const CHANNELS: usize> SvfNode<CHANNELS> {
     /// * `cutoff_hz` - The cutoff frequency in hertz in the range `[20.0, 20480.0]`
     /// * `q_factor` - The quality (q) factor
     /// * `enabled` - Whether or not this node is enabled
-    pub const fn from_notch(cutoff_hz: f32, q_factor: f32, enabled: bool) -> Self {
+    pub const fn from_notch(cutoff_hz: f32, q_factor: f32) -> Self {
         Self {
             filter_type: SvfType::Notch,
             cutoff_hz,
             q_factor,
             gain: Volume::UNITY_GAIN,
-            enabled,
             smooth_seconds: DEFAULT_SMOOTH_SECONDS,
             coeff_update_factor: CoeffUpdateFactor(5),
         }
@@ -333,13 +318,12 @@ impl<const CHANNELS: usize> SvfNode<CHANNELS> {
     /// * `cutoff_hz` - The cutoff frequency in hertz in the range `[20.0, 20480.0]`
     /// * `q_factor` - The quality (q) factor
     /// * `enabled` - Whether or not this node is enabled
-    pub const fn from_allpass(cutoff_hz: f32, q_factor: f32, enabled: bool) -> Self {
+    pub const fn from_allpass(cutoff_hz: f32, q_factor: f32) -> Self {
         Self {
             filter_type: SvfType::Allpass,
             cutoff_hz,
             q_factor,
             gain: Volume::UNITY_GAIN,
-            enabled,
             smooth_seconds: DEFAULT_SMOOTH_SECONDS,
             coeff_update_factor: CoeffUpdateFactor(5),
         }
@@ -480,20 +464,24 @@ impl<const CHANNELS: usize> SvfNode<CHANNELS> {
 impl<const CHANNELS: usize> AudioNode for SvfNode<CHANNELS> {
     type Configuration = SvfNodeConfig;
 
-    fn info(&self, _config: &Self::Configuration) -> AudioNodeInfo {
-        AudioNodeInfo::new()
-            .debug_name("svf")
-            .channel_config(ChannelConfig {
-                num_inputs: ChannelCount::new(CHANNELS as u32).unwrap(),
-                num_outputs: ChannelCount::new(CHANNELS as u32).unwrap(),
-            })
+    fn info(&self, _config: &Self::Configuration) -> Result<AudioNodeInfo, NodeError> {
+        Ok(
+            AudioNodeInfo::new()
+                .debug_name("svf")
+                .channel_config(ChannelConfig {
+                    num_inputs: ChannelCount::new(CHANNELS as u32).unwrap(),
+                    num_outputs: ChannelCount::new(CHANNELS as u32).unwrap(),
+                })
+                .in_place_buffers(true), // Use SVF node as a test for in-place buffers, even
+                                         // though it currently does not improve performance
+        )
     }
 
     fn construct_processor(
         &self,
         config: &Self::Configuration,
         cx: ConstructProcessorContext,
-    ) -> impl AudioNodeProcessor {
+    ) -> Result<impl AudioNodeProcessor, NodeError> {
         let cutoff_hz = self
             .cutoff_hz
             .clamp(config.freq_range.start, config.freq_range.end);
@@ -539,11 +527,11 @@ impl<const CHANNELS: usize> AudioNode for SvfNode<CHANNELS> {
                 },
                 cx.stream_info.sample_rate,
             ),
-            enable_declicker: Declicker::from_enabled(self.enabled),
             freq_range: config.freq_range.clone(),
             q_range: config.q_range.clone(),
             gain_range: min_gain..max_gain,
             coeff_update_mask: self.coeff_update_factor.mask(),
+            params_changed: false,
         };
 
         new_self.update_coefficients(
@@ -553,7 +541,7 @@ impl<const CHANNELS: usize> AudioNode for SvfNode<CHANNELS> {
             cx.stream_info.sample_rate_recip as f32,
         );
 
-        new_self
+        Ok(new_self)
     }
 }
 
@@ -570,12 +558,11 @@ struct Processor<const CHANNELS: usize> {
     q_factor: SmoothedParam,
     gain: SmoothedParam,
 
-    enable_declicker: Declicker,
-
     freq_range: Range<f32>,
     q_range: Range<f32>,
     gain_range: Range<f32>,
     coeff_update_mask: CoeffUpdateMask,
+    params_changed: bool,
 }
 
 impl<const CHANNELS: usize> Processor<CHANNELS> {
@@ -660,17 +647,8 @@ impl<const CHANNELS: usize> Processor<CHANNELS> {
 
     /// Smoothing loop for single-filter types that don't use gain
     /// (Lowpass, Highpass, Notch, Allpass).
-    fn smoothing_loop_single(
-        &mut self,
-        info: &ProcInfo,
-        inputs: &[&[f32]],
-        outputs: &mut [&mut [f32]],
-    ) {
-        assert!(inputs.len() == CHANNELS);
+    fn smoothing_loop_single(&mut self, info: &ProcInfo, outputs: &mut [&mut [f32]]) {
         assert!(outputs.len() == CHANNELS);
-        for ch in inputs.iter() {
-            assert!(ch.len() >= info.frames);
-        }
         for ch in outputs.iter() {
             assert!(ch.len() >= info.frames);
         }
@@ -686,15 +664,15 @@ impl<const CHANNELS: usize> Processor<CHANNELS> {
 
             let s: [f32; CHANNELS] = core::array::from_fn(|ch_i| {
                 // Safety: These bounds have been checked above.
-                unsafe { *inputs.get_unchecked(ch_i).get_unchecked(i) }
+                unsafe { *outputs.get_unchecked(ch_i).get_unchecked(i) }
             });
 
             let out = self.filter_0.process(s, &self.filter_0_coeff);
 
-            for ch_i in 0..CHANNELS {
+            for (ch_i, &o) in out.iter().enumerate().take(CHANNELS) {
                 // Safety: These bounds have been checked above.
                 unsafe {
-                    *outputs.get_unchecked_mut(ch_i).get_unchecked_mut(i) = out[ch_i];
+                    *outputs.get_unchecked_mut(ch_i).get_unchecked_mut(i) = o;
                 }
             }
         }
@@ -702,17 +680,8 @@ impl<const CHANNELS: usize> Processor<CHANNELS> {
 
     /// Smoothing loop for single-filter types that use gain
     /// (LowShelf, HighShelf, Bell).
-    fn smoothing_loop_single_with_gain(
-        &mut self,
-        info: &ProcInfo,
-        inputs: &[&[f32]],
-        outputs: &mut [&mut [f32]],
-    ) {
-        assert!(inputs.len() == CHANNELS);
+    fn smoothing_loop_single_with_gain(&mut self, info: &ProcInfo, outputs: &mut [&mut [f32]]) {
         assert!(outputs.len() == CHANNELS);
-        for ch in inputs.iter() {
-            assert!(ch.len() >= info.frames);
-        }
         for ch in outputs.iter() {
             assert!(ch.len() >= info.frames);
         }
@@ -729,15 +698,15 @@ impl<const CHANNELS: usize> Processor<CHANNELS> {
 
             let s: [f32; CHANNELS] = core::array::from_fn(|ch_i| {
                 // Safety: These bounds have been checked above.
-                unsafe { *inputs.get_unchecked(ch_i).get_unchecked(i) }
+                unsafe { *outputs.get_unchecked(ch_i).get_unchecked(i) }
             });
 
             let out = self.filter_0.process(s, &self.filter_0_coeff);
 
-            for ch_i in 0..CHANNELS {
+            for (ch_i, &o) in out.iter().enumerate().take(CHANNELS) {
                 // Safety: These bounds have been checked above.
                 unsafe {
-                    *outputs.get_unchecked_mut(ch_i).get_unchecked_mut(i) = out[ch_i];
+                    *outputs.get_unchecked_mut(ch_i).get_unchecked_mut(i) = o;
                 }
             }
         }
@@ -745,17 +714,8 @@ impl<const CHANNELS: usize> Processor<CHANNELS> {
 
     /// Smoothing loop for dual-filter types that don't use gain
     /// (LowpassX2, HighpassX2, Bandpass).
-    fn smoothing_loop_dual(
-        &mut self,
-        info: &ProcInfo,
-        inputs: &[&[f32]],
-        outputs: &mut [&mut [f32]],
-    ) {
-        assert!(inputs.len() == CHANNELS);
+    fn smoothing_loop_dual(&mut self, info: &ProcInfo, outputs: &mut [&mut [f32]]) {
         assert!(outputs.len() == CHANNELS);
-        for ch in inputs.iter() {
-            assert!(ch.len() >= info.frames);
-        }
         for ch in outputs.iter() {
             assert!(ch.len() >= info.frames);
         }
@@ -771,60 +731,55 @@ impl<const CHANNELS: usize> Processor<CHANNELS> {
 
             let s: [f32; CHANNELS] = core::array::from_fn(|ch_i| {
                 // Safety: These bounds have been checked above.
-                unsafe { *inputs.get_unchecked(ch_i).get_unchecked(i) }
+                unsafe { *outputs.get_unchecked(ch_i).get_unchecked(i) }
             });
 
             let s = self.filter_0.process(s, &self.filter_0_coeff);
             let out = self.filter_1.process(s, &self.filter_1_coeff);
 
-            for ch_i in 0..CHANNELS {
+            for (ch_i, &o) in out.iter().enumerate().take(CHANNELS) {
                 // Safety: These bounds have been checked above.
                 unsafe {
-                    *outputs.get_unchecked_mut(ch_i).get_unchecked_mut(i) = out[ch_i];
+                    *outputs.get_unchecked_mut(ch_i).get_unchecked_mut(i) = o;
                 }
             }
         }
     }
 }
 
-impl<const CHANNELS: usize> AudioNodeProcessor for Processor<CHANNELS> {
-    fn process(
-        &mut self,
-        info: &ProcInfo,
-        buffers: ProcBuffers,
-        events: &mut ProcEvents,
-        extra: &mut ProcExtra,
-    ) -> ProcessStatus {
-        let mut params_changed = false;
+impl<const CHANNELS: usize> Processor<CHANNELS> {
+    fn reset(&mut self) {
+        self.cutoff_hz.reset_to_target();
+        self.filter_0.reset();
+        self.filter_1.reset();
+    }
+}
 
+impl<const CHANNELS: usize> AudioNodeProcessor for Processor<CHANNELS> {
+    fn events(&mut self, info: &ProcInfo, events: &mut ProcEvents, _extra: &mut ProcExtra) {
         for patch in events.drain_patches::<SvfNode<CHANNELS>>() {
             match patch {
                 SvfNodePatch::FilterType(filter_type) => {
-                    params_changed = true;
+                    self.params_changed = true;
                     self.filter_type = filter_type;
                 }
                 SvfNodePatch::CutoffHz(cutoff) => {
-                    params_changed = true;
+                    self.params_changed = true;
                     self.cutoff_hz
                         .set_value(cutoff.clamp(self.freq_range.start, self.freq_range.end));
                 }
                 SvfNodePatch::QFactor(q_factor) => {
-                    params_changed = true;
+                    self.params_changed = true;
                     self.q_factor
                         .set_value(q_factor.clamp(self.q_range.start, self.q_range.end));
                 }
                 SvfNodePatch::Gain(gain) => {
-                    params_changed = true;
+                    self.params_changed = true;
                     let mut gain = gain.amp().clamp(self.gain_range.start, self.gain_range.end);
                     if gain > 0.99999 && gain < 1.00001 {
                         gain = 1.0;
                     }
                     self.gain.set_value(gain);
-                }
-                SvfNodePatch::Enabled(enabled) => {
-                    // Tell the declicker to crossfade.
-                    self.enable_declicker
-                        .fade_to_enabled(enabled, &extra.declick_values);
                 }
                 SvfNodePatch::SmoothSeconds(seconds) => {
                     self.cutoff_hz.set_smooth_seconds(seconds, info.sample_rate);
@@ -834,22 +789,27 @@ impl<const CHANNELS: usize> AudioNodeProcessor for Processor<CHANNELS> {
                 }
             }
         }
+    }
 
-        if self.enable_declicker.disabled() {
-            // Disabled. Bypass this node.
-            return ProcessStatus::Bypass;
-        }
+    fn bypassed(&mut self, _bypassed: bool) {
+        self.reset();
+    }
 
-        if info.in_silence_mask.all_channels_silent(CHANNELS) && self.enable_declicker.has_settled()
-        {
+    fn process(
+        &mut self,
+        info: &ProcInfo,
+        buffers: ProcBuffers,
+        _extra: &mut ProcExtra,
+    ) -> ProcessStatus {
+        // Make sure that in-place buffer processing is being handled correctly.
+        debug_assert_eq!(buffers.inputs.len(), 0);
+
+        if info.out_silence_mask.all_channels_silent(CHANNELS) {
             // Outputs will be silent, so no need to process.
 
             // Reset the smoothers and filters since they don't need to smooth any
             // output.
-            self.cutoff_hz.reset_to_target();
-            self.filter_0.reset();
-            self.filter_1.reset();
-            self.enable_declicker.reset_to_target();
+            self.reset();
 
             return ProcessStatus::ClearAllOutputs;
         }
@@ -858,13 +818,13 @@ impl<const CHANNELS: usize> AudioNodeProcessor for Processor<CHANNELS> {
         {
             match self.filter_type {
                 SvfType::Lowpass | SvfType::Highpass | SvfType::Notch | SvfType::Allpass => {
-                    self.smoothing_loop_single(info, buffers.inputs, buffers.outputs)
+                    self.smoothing_loop_single(info, buffers.outputs)
                 }
                 SvfType::LowShelf | SvfType::HighShelf | SvfType::Bell => {
-                    self.smoothing_loop_single_with_gain(info, buffers.inputs, buffers.outputs)
+                    self.smoothing_loop_single_with_gain(info, buffers.outputs)
                 }
                 SvfType::LowpassX2 | SvfType::HighpassX2 | SvfType::Bandpass => {
-                    self.smoothing_loop_dual(info, buffers.inputs, buffers.outputs)
+                    self.smoothing_loop_dual(info, buffers.outputs)
                 }
             }
 
@@ -879,7 +839,8 @@ impl<const CHANNELS: usize> AudioNodeProcessor for Processor<CHANNELS> {
         } else {
             // The cutoff parameter is not currently smoothing, so we can optimize by
             // only updating the filter coefficients once.
-            if params_changed {
+            if self.params_changed {
+                self.params_changed = false;
                 self.update_coefficients(
                     self.cutoff_hz.target_value(),
                     self.q_factor.target_value(),
@@ -888,11 +849,7 @@ impl<const CHANNELS: usize> AudioNodeProcessor for Processor<CHANNELS> {
                 );
             }
 
-            assert!(buffers.inputs.len() == CHANNELS);
             assert!(buffers.outputs.len() == CHANNELS);
-            for ch in buffers.inputs.iter() {
-                assert!(ch.len() >= info.frames);
-            }
             for ch in buffers.outputs.iter() {
                 assert!(ch.len() >= info.frames);
             }
@@ -901,16 +858,15 @@ impl<const CHANNELS: usize> AudioNodeProcessor for Processor<CHANNELS> {
                 for i in 0..info.frames {
                     let s: [f32; CHANNELS] = core::array::from_fn(|ch_i| {
                         // Safety: These bounds have been checked above.
-                        unsafe { *buffers.inputs.get_unchecked(ch_i).get_unchecked(i) }
+                        unsafe { *buffers.outputs.get_unchecked(ch_i).get_unchecked(i) }
                     });
 
                     let out = self.filter_0.process(s, &self.filter_0_coeff);
 
-                    for ch_i in 0..CHANNELS {
+                    for (ch_i, &o) in out.iter().enumerate().take(CHANNELS) {
                         // Safety: These bounds have been checked above.
                         unsafe {
-                            *buffers.outputs.get_unchecked_mut(ch_i).get_unchecked_mut(i) =
-                                out[ch_i];
+                            *buffers.outputs.get_unchecked_mut(ch_i).get_unchecked_mut(i) = o;
                         }
                     }
                 }
@@ -918,31 +874,21 @@ impl<const CHANNELS: usize> AudioNodeProcessor for Processor<CHANNELS> {
                 for i in 0..info.frames {
                     let s: [f32; CHANNELS] = core::array::from_fn(|ch_i| {
                         // Safety: These bounds have been checked above.
-                        unsafe { *buffers.inputs.get_unchecked(ch_i).get_unchecked(i) }
+                        unsafe { *buffers.outputs.get_unchecked(ch_i).get_unchecked(i) }
                     });
 
                     let s = self.filter_0.process(s, &self.filter_0_coeff);
                     let out = self.filter_1.process(s, &self.filter_1_coeff);
 
-                    for ch_i in 0..CHANNELS {
+                    for (ch_i, &o) in out.iter().enumerate().take(CHANNELS) {
                         // Safety: These bounds have been checked above.
                         unsafe {
-                            *buffers.outputs.get_unchecked_mut(ch_i).get_unchecked_mut(i) =
-                                out[ch_i];
+                            *buffers.outputs.get_unchecked_mut(ch_i).get_unchecked_mut(i) = o;
                         }
                     }
                 }
             }
         }
-
-        // Crossfade between the wet and dry signals to declick enabling/disabling.
-        self.enable_declicker.process_crossfade(
-            buffers.inputs,
-            buffers.outputs,
-            info.frames,
-            &extra.declick_values,
-            DeclickFadeCurve::Linear,
-        );
 
         ProcessStatus::OutputsModified
     }

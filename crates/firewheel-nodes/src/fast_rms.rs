@@ -1,5 +1,6 @@
 use bevy_platform::sync::atomic::{AtomicU32, Ordering};
 use firewheel_core::{
+    StreamInfo,
     atomic_float::AtomicF32,
     channel_config::{ChannelConfig, ChannelCount},
     collector::ArcGc,
@@ -10,9 +11,9 @@ use firewheel_core::{
         AudioNode, AudioNodeInfo, AudioNodeProcessor, ConstructProcessorContext, EmptyConfig,
         ProcBuffers, ProcExtra, ProcInfo, ProcStreamCtx, ProcessStatus,
     },
-    StreamInfo,
 };
 
+use firewheel_core::node::NodeError;
 #[cfg(not(feature = "std"))]
 use num_traits::Float;
 
@@ -27,8 +28,6 @@ use num_traits::Float;
 #[cfg_attr(feature = "bevy_reflect", derive(bevy_reflect::Reflect))]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct FastRmsNode {
-    /// Whether or not this node is enabled.
-    pub enabled: bool,
     /// The size of the window used for measuring the RMS value.
     ///
     /// Smaller values are better at detecting short bursts of loudness (transients),
@@ -41,7 +40,6 @@ pub struct FastRmsNode {
 impl Default for FastRmsNode {
     fn default() -> Self {
         Self {
-            enabled: true,
             window_size_secs: 50.0 / 1_000.0,
         }
     }
@@ -65,9 +63,9 @@ impl FastRmsState {
 
     /// Get the estimated RMS value in decibels.
     ///
-    /// * `db_epsilon` - If the RMS value is less than or equal to this value, then it
-    /// will be clamped to `f32::NEG_INFINITY` (silence). (You can use
-    /// [firewheel_core::dsp::volume::DEFAULT_DB_EPSILON].)
+    /// * `min_db` - If the RMS value is less than or equal to this value, then it
+    ///   will be clamped to `f32::NEG_INFINITY` (silence). (You can use
+    ///   [firewheel_core::dsp::volume::DEFAULT_MIN_DB].)
     ///
     /// If the node is currently disabled, then this will return a value
     /// of `f32::NEG_INFINITY` (silence).
@@ -75,11 +73,11 @@ impl FastRmsState {
     /// Note this node doesn't calculate the true RMS (That requires a much more expensive
     /// algorithm using a sliding window.) But it should be good enough for games that
     /// simply wish to react to player audio.
-    pub fn rms_db(&self, db_epsilon: f32) -> f32 {
+    pub fn rms_db(&self, min_db: f32) -> f32 {
         let rms = amp_to_db(self.shared_state.rms_value.load(Ordering::Relaxed));
         self.shared_state.read_count.fetch_add(1, Ordering::Relaxed);
 
-        if rms <= db_epsilon {
+        if rms <= min_db {
             f32::NEG_INFINITY
         } else {
             rms
@@ -90,34 +88,34 @@ impl FastRmsState {
 impl AudioNode for FastRmsNode {
     type Configuration = EmptyConfig;
 
-    fn info(&self, _config: &Self::Configuration) -> AudioNodeInfo {
-        AudioNodeInfo::new()
+    fn info(&self, _config: &Self::Configuration) -> Result<AudioNodeInfo, NodeError> {
+        Ok(AudioNodeInfo::new()
             .debug_name("fast_rms")
             .channel_config(ChannelConfig {
                 num_inputs: ChannelCount::MONO,
                 num_outputs: ChannelCount::ZERO,
             })
-            .custom_state(FastRmsState::new())
+            .custom_state(FastRmsState::new()))
     }
 
     fn construct_processor(
         &self,
         _config: &Self::Configuration,
         cx: ConstructProcessorContext,
-    ) -> impl AudioNodeProcessor {
+    ) -> Result<impl AudioNodeProcessor, NodeError> {
         let window_frames =
             (self.window_size_secs * cx.stream_info.sample_rate.get() as f32).round() as usize;
 
         let custom_state = cx.custom_state::<FastRmsState>().unwrap();
 
-        Processor {
-            params: self.clone(),
+        Ok(Processor {
+            params: *self,
             shared_state: ArcGc::clone(&custom_state.shared_state),
             squares: 0.0,
             num_squared_values: 0,
             window_frames,
             last_read_count: 0,
-        }
+        })
     }
 }
 
@@ -131,13 +129,7 @@ struct Processor {
 }
 
 impl AudioNodeProcessor for Processor {
-    fn process(
-        &mut self,
-        info: &ProcInfo,
-        buffers: ProcBuffers,
-        events: &mut ProcEvents,
-        _extra: &mut ProcExtra,
-    ) -> ProcessStatus {
+    fn events(&mut self, info: &ProcInfo, events: &mut ProcEvents, _extra: &mut ProcExtra) {
         for patch in events.drain_patches::<FastRmsNode>() {
             match patch {
                 FastRmsNodePatch::WindowSizeSecs(window_size_secs) => {
@@ -151,21 +143,25 @@ impl AudioNodeProcessor for Processor {
                         self.num_squared_values = 0;
                     }
                 }
-                _ => {}
             }
 
             self.params.apply(patch);
         }
+    }
 
-        if !self.params.enabled {
-            self.shared_state.rms_value.store(0.0, Ordering::Relaxed);
+    fn bypassed(&mut self, _bypassed: bool) {
+        self.shared_state.rms_value.store(0.0, Ordering::Relaxed);
 
-            self.squares = 0.0;
-            self.num_squared_values = 0;
+        self.squares = 0.0;
+        self.num_squared_values = 0;
+    }
 
-            return ProcessStatus::Bypass;
-        }
-
+    fn process(
+        &mut self,
+        info: &ProcInfo,
+        buffers: ProcBuffers,
+        _extra: &mut ProcExtra,
+    ) -> ProcessStatus {
         let mut frames_processed = 0;
         while frames_processed < info.frames {
             let process_frames =

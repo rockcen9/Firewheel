@@ -25,10 +25,12 @@ fn main() {
     let beep_test_node = BeepTestNode {
         freq_hz: BEEP_FREQUENCY_HZ,
         volume: BEEP_VOLUME,
-        enabled: true,
     };
 
-    let beep_test_id = cx.add_node(beep_test_node, None);
+    let beep_test_id = cx
+        .add_node(beep_test_node, None)
+        .expect("Volume pan node should construct without error");
+
     let graph_out_id = cx.graph_out_node_id();
 
     cx.connect(beep_test_id, graph_out_id, &[(0, 0), (0, 1)], false)
@@ -37,22 +39,23 @@ fn main() {
     let start = Instant::now();
     while start.elapsed() < BEEP_DURATION {
         // Update the firewheel context.
-        // This must be called reguarly (i.e. once every frame).
+        // This must be called regularly (i.e. once every frame).
         if let Err(e) = cx.update() {
             tracing::error!("{:?}", &e);
         }
 
-        if let Err(e) = stream.poll_status() {
-            tracing::error!("{:?}", &e);
+        // Log any stream errors/warnings that have occurred.
+        stream.log_status();
 
-            // The stream has stopped unexpectedly (i.e the user has
-            // unplugged their headphones.)
-            //
-            // Typically you should start a new stream as soon as
-            // possible to resume processing (even if it's a dummy
-            // output device).
-            //
-            // In this example we just quit the application.
+        // The stream has stopped unexpectedly (i.e the user has
+        // unplugged their headphones.)
+        //
+        // Typically you should start a new stream as soon as
+        // possible to resume processing (even if it's a dummy
+        // output device).
+        //
+        // In this example we just quit the application.
+        if !stream.is_running() {
             break;
         }
 

@@ -75,6 +75,8 @@ pub enum NodeEventType {
         /// The path to the parameter.
         path: ParamPath,
     },
+    /// Set the bypass state of the node.
+    SetBypassed(bool),
     /// Custom event type stored on the heap.
     Custom(OwnedGc<Box<dyn Any + Send + 'static>>),
     /// Custom event type stored on the stack as raw bytes.
@@ -163,6 +165,7 @@ impl core::fmt::Debug for NodeEventType {
                 .finish(),
             NodeEventType::Custom(_) => f.debug_tuple("Custom").finish_non_exhaustive(),
             NodeEventType::CustomBytes(f0) => f.debug_tuple("CustomBytes").field(&f0).finish(),
+            NodeEventType::SetBypassed(b) => f.debug_tuple("SetBypassed").field(&b).finish(),
             #[cfg(feature = "midi_events")]
             NodeEventType::MIDI(f0) => f.debug_tuple("MIDI").field(&f0).finish(),
         }
@@ -392,6 +395,10 @@ impl<'a> ProcEvents<'a> {
         self.indices.len()
     }
 
+    pub fn is_empty(&self) -> bool {
+        self.indices.is_empty()
+    }
+
     /// Iterate over all events, draining the events from the list.
     pub fn drain<'b>(&'b mut self) -> impl IntoIterator<Item = NodeEventType> + use<'b> {
         self.indices.drain(..).map(|index_type| match index_type {
@@ -417,7 +424,7 @@ impl<'a> ProcEvents<'a> {
     ///
     /// The iterator returns `(event_type, Option<event_instant>)`
     /// where `event_type` is the event, `event_instant` is the instant the
-    /// event was schedueld for. If the event was not scheduled, then
+    /// event was scheduled for. If the event was not scheduled, then
     /// the latter will be `None`.
     #[cfg(feature = "scheduled_events")]
     pub fn drain_with_timestamps<'b>(
@@ -481,7 +488,7 @@ impl<'a> ProcEvents<'a> {
     /// returning the timestamp the event was scheduled for.
     ///
     /// The iterator returns `(patch, Option<event_instant>)`
-    /// where `event_instant` is the instant the event was schedueld for. If the event
+    /// where `event_instant` is the instant the event was scheduled for. If the event
     /// was not scheduled, then the latter will be `None`.
     ///
     /// ```
@@ -518,9 +525,9 @@ impl<'a> ProcEvents<'a> {
         &'b mut self,
     ) -> impl IntoIterator<Item = (<T as crate::diff::Patch>::Patch, Option<EventInstant>)> + use<'b, T>
     {
-        // Ideally this would parameterise the `FnMut` over some `impl From<PatchEvent<T>>`
+        // Ideally this would parameterize the `FnMut` over some `impl From<PatchEvent<T>>`
         // but it would require a marker trait for the `diff::Patch::Patch` assoc type to
-        // prevent overlapping impls.
+        // prevent overlapping implementations.
         self.drain_with_timestamps()
             .into_iter()
             .filter_map(|(e, timestamp)| T::patch_event(&e).map(|patch| (patch, timestamp)))

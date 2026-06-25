@@ -1,7 +1,7 @@
 use firewheel::{
     cpal::CpalStream,
     diff::Memo,
-    dsp::volume::{DbMeterNormalizer, Volume, DEFAULT_DB_EPSILON},
+    dsp::volume::{DbMeterNormalizer, Volume, DEFAULT_MIN_DB},
     node::NodeID,
     nodes::{
         peak_meter::{PeakMeterNode, PeakMeterSmoother, PeakMeterState},
@@ -9,9 +9,9 @@ use firewheel::{
     },
     FirewheelContext,
 };
-use symphonium::SymphoniumLoader;
+use symphonium::cache::SymphoniumCache;
 
-pub const SAMPLE_PATHS: [&'static str; 4] = [
+pub const SAMPLE_PATHS: [&str; 4] = [
     "assets/test_files/swosh-sword-swing.flac",
     "assets/test_files/bird-sound.wav",
     "assets/test_files/beep_up.wav",
@@ -41,33 +41,45 @@ impl AudioSystem {
 
         let sample_rate = cx.stream_info().unwrap().sample_rate;
 
-        let mut loader = SymphoniumLoader::new();
+        let cache = SymphoniumCache::default();
 
         let graph_out = cx.graph_out_node_id();
 
         let peak_meter_node = PeakMeterNode::<2> { enabled: true };
         let peak_meter_smoother = PeakMeterSmoother::<2>::new(Default::default());
 
-        let peak_meter_id = cx.add_node(peak_meter_node.clone(), None);
+        let peak_meter_id = cx
+            .add_node(peak_meter_node, None)
+            .expect("Peak meter node should construct without error");
+
         cx.connect(peak_meter_id, graph_out, &[(0, 0), (1, 1)], false)
             .unwrap();
 
         let samplers = SAMPLE_PATHS
             .iter()
             .map(|path| {
-                let sample = firewheel::load_audio_file(
-                    &mut loader,
-                    path,
-                    Some(sample_rate),
-                    Default::default(),
+                let probed = symphonium::probe_from_file(
+                    path, None, // Custom container probe
                 )
-                .unwrap()
-                .into_dyn_resource();
+                .unwrap();
+                let sample = firewheel::dyn_symphonium_resource(
+                    symphonium::decode(
+                        probed,
+                        &symphonium::DecodeConfig::default(),
+                        Some(sample_rate), // target sample rate
+                        Some(&cache),      // An optional cache
+                        None,              // Custom codec registry
+                    )
+                    .unwrap(),
+                );
 
-                let mut params = SamplerNode::default();
-                params.set_sample(sample);
+                let params = SamplerNode::default();
 
-                let node_id = cx.add_node(params.clone(), None);
+                let node_id = cx
+                    .add_node(params, None)
+                    .expect("Sampler node should construct without error");
+
+                cx.queue_event_for(node_id, SamplerNode::set_dyn_sample_event(sample));
 
                 cx.connect(node_id, peak_meter_id, &[(0, 0), (1, 1)], false)
                     .unwrap();
@@ -176,22 +188,23 @@ impl AudioSystem {
 
     pub fn update(&mut self) {
         // Update the firewheel context.
-        // This must be called reguarly (i.e. once every frame).
+        // This must be called regularly (i.e. once every frame).
         if let Err(e) = self.cx.update() {
             tracing::error!("{:?}", &e);
         }
 
-        if let Err(e) = self.stream.poll_status() {
-            tracing::error!("{:?}", &e);
+        // Log any stream errors/warnings that have occurred.
+        self.stream.log_status();
 
-            // The stream has stopped unexpectedly (i.e the user has
-            // unplugged their headphones.)
-            //
-            // Typically you should start a new stream as soon as
-            // possible to resume processing (even if it's a dummy
-            // output device).
-            //
-            // In this example we just quit the application.
+        // The stream has stopped unexpectedly (i.e the user has
+        // unplugged their headphones.)
+        //
+        // Typically you should start a new stream as soon as
+        // possible to resume processing (even if it's a dummy
+        // output device).
+        //
+        // In this example we just quit the application.
+        if !self.stream.all_streams_ok() {
             panic!("Stream stopped unexpectedly!");
         }
     }
@@ -201,7 +214,7 @@ impl AudioSystem {
             self.cx
                 .node_state::<PeakMeterState<2>>(self.peak_meter_id)
                 .unwrap()
-                .peak_gain_db(DEFAULT_DB_EPSILON),
+                .peak_gain_db(DEFAULT_MIN_DB),
             delta_seconds,
         );
     }

@@ -1,7 +1,10 @@
 use firewheel_core::{
-    dsp::{buffer::ChannelBuffer, declick::DeclickValues},
-    node::ProcStreamCtx,
     StreamInfo,
+    dsp::{
+        buffer::ConstSequentialBuffer,
+        declick::{DeclickValues, Declicker},
+    },
+    node::ProcStreamCtx,
 };
 use ringbuf::traits::{Consumer, Producer};
 
@@ -30,19 +33,21 @@ impl FirewheelProcessorInner {
                         &mut self.extra.logger,
                         #[cfg(feature = "scheduled_events")]
                         self.sample_rate,
+                        #[cfg(feature = "scheduled_events")]
+                        self.clock_samples,
                         #[cfg(feature = "musical_transport")]
                         &self.proc_transport_state,
                     );
 
                     let _ = self
                         .to_graph_tx
-                        .try_push(ProcessorToContextMsg::ReturnEventGroup(event_group));
+                        .try_push(ProcessorToContextMsg::DropEventGroup(event_group));
                 }
                 ContextToProcessorMsg::NewSchedule(new_schedule_data) => {
                     self.new_schedule(new_schedule_data);
                 }
-                ContextToProcessorMsg::HardClipOutputs(hard_clip_outputs) => {
-                    self.hard_clip_outputs = hard_clip_outputs;
+                ContextToProcessorMsg::SetFlags(flags) => {
+                    self.flags = flags;
                 }
                 #[cfg(feature = "musical_transport")]
                 ContextToProcessorMsg::SetTransportState(new_transport_state) => {
@@ -55,7 +60,7 @@ impl FirewheelProcessorInner {
 
                     let _ = self
                         .to_graph_tx
-                        .try_push(ProcessorToContextMsg::ReturnClearScheduledEvents(msgs));
+                        .try_push(ProcessorToContextMsg::DropClearScheduledEvents(msgs));
                 }
             }
         }
@@ -97,29 +102,35 @@ impl FirewheelProcessorInner {
                         id: *node_id,
                         processor: node_entry.processor,
                         is_pre_process: false,
+                        in_place_buffers: false,
                     });
                 }
             }
 
             let _ = self
                 .to_graph_tx
-                .try_push(ProcessorToContextMsg::ReturnSchedule(old_schedule_data));
+                .try_push(ProcessorToContextMsg::DropSchedule(old_schedule_data));
         }
 
         for n in new_schedule_data.new_node_processors.drain(..) {
             assert!((n.id.0.slot() as usize) < self.nodes.capacity());
 
-            assert!(self
-                .nodes
-                .insert_at(
-                    n.id.0,
-                    NodeEntry {
-                        processor: n.processor,
-                        prev_output_was_silent: true,
-                        event_data: NodeEventSchedulerData::new(n.is_pre_process),
-                    }
-                )
-                .is_none());
+            assert!(
+                self.nodes
+                    .insert_at(
+                        n.id.0,
+                        NodeEntry {
+                            processor: n.processor,
+                            prev_output_was_silent: true,
+                            event_data: NodeEventSchedulerData::new(n.is_pre_process),
+                            bypass_declick: Declicker::SettledAt1,
+                            is_bypassed: false,
+                            is_first_process: true,
+                            in_place_buffers: n.in_place_buffers,
+                        }
+                    )
+                    .is_none()
+            );
         }
 
         #[cfg(feature = "scheduled_events")]
@@ -127,6 +138,9 @@ impl FirewheelProcessorInner {
             self.event_scheduler
                 .remove_events_from_removed_nodes(&self.nodes);
         }
+
+        self.profiler_tx
+            .new_schedule(&new_schedule_data.schedule, &mut self.extra.logger);
 
         self.schedule_data = Some(new_schedule_data);
     }
@@ -147,7 +161,7 @@ impl FirewheelProcessorInner {
 
         let _ = self
             .to_graph_tx
-            .try_push(ProcessorToContextMsg::ReturnTransportState(
+            .try_push(ProcessorToContextMsg::DropTransportState(
                 old_transport_state,
             ));
     }
@@ -205,7 +219,7 @@ impl FirewheelProcessorInner {
             self.max_block_frames = stream_info.max_block_frames.get() as usize;
 
             self.extra.scratch_buffers =
-                ChannelBuffer::new(stream_info.max_block_frames.get() as usize);
+                ConstSequentialBuffer::new(stream_info.max_block_frames.get() as usize);
         }
     }
 }

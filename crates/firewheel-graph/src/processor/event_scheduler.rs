@@ -6,7 +6,7 @@ use bevy_platform::prelude::Vec;
 use arrayvec::ArrayVec;
 use firewheel_core::{
     clock::{DurationSamples, InstantSamples},
-    event::{NodeEvent, ProcEvents, ProcEventsIndex},
+    event::{NodeEvent, NodeEventType, ProcEvents, ProcEventsIndex},
     log::RealtimeLogger,
     node::{NodeID, ProcBuffers, ProcExtra, ProcInfo},
 };
@@ -24,7 +24,7 @@ use core::num::NonZeroU32;
 use firewheel_core::{clock::EventInstant, event::ScheduledEventEntry};
 
 #[cfg(feature = "musical_transport")]
-use crate::processor::{transport::TransportSyncInfo, ProcTransportState};
+use crate::processor::{ProcTransportState, transport::TransportSyncInfo};
 
 const MAX_CLUMP_INDICES: usize = 8;
 
@@ -99,6 +99,7 @@ impl EventScheduler {
         nodes: &mut Arena<NodeEntry>,
         logger: &mut RealtimeLogger,
         #[cfg(feature = "scheduled_events")] sample_rate: NonZeroU32,
+        #[cfg(feature = "scheduled_events")] clock_samples: InstantSamples,
         #[cfg(feature = "musical_transport")] proc_transport_state: &ProcTransportState,
     ) {
         #[cfg(feature = "scheduled_events")]
@@ -112,6 +113,8 @@ impl EventScheduler {
                     logger,
                     #[cfg(feature = "scheduled_events")]
                     sample_rate,
+                    #[cfg(feature = "scheduled_events")]
+                    clock_samples,
                     #[cfg(feature = "musical_transport")]
                     proc_transport_state,
                 );
@@ -125,6 +128,7 @@ impl EventScheduler {
         node_data: &mut NodeEventSchedulerData,
         logger: &mut RealtimeLogger,
         #[cfg(feature = "scheduled_events")] sample_rate: NonZeroU32,
+        #[cfg(feature = "scheduled_events")] clock_samples: InstantSamples,
         #[cfg(feature = "musical_transport")] proc_transport_state: &ProcTransportState,
     ) {
         #[cfg(feature = "scheduled_events")]
@@ -141,20 +145,32 @@ impl EventScheduler {
             };
 
             let time_samples = match event_instant {
-                EventInstant::Samples(samples) => {
+                EventInstant::AtClockSamples(samples) => {
                     self.num_scheduled_non_musical_events += 1;
                     node_data.num_scheduled_non_musical_events += 1;
 
                     samples
                 }
-                EventInstant::Seconds(seconds) => {
+                EventInstant::AtClockSeconds(seconds) => {
                     self.num_scheduled_non_musical_events += 1;
                     node_data.num_scheduled_non_musical_events += 1;
 
                     seconds.to_samples(sample_rate)
                 }
+                EventInstant::DelaySamples(samples) => {
+                    self.num_scheduled_non_musical_events += 1;
+                    node_data.num_scheduled_non_musical_events += 1;
+
+                    clock_samples + samples
+                }
+                EventInstant::DelaySeconds(seconds) => {
+                    self.num_scheduled_non_musical_events += 1;
+                    node_data.num_scheduled_non_musical_events += 1;
+
+                    clock_samples + seconds.to_samples(sample_rate)
+                }
                 #[cfg(feature = "musical_transport")]
-                EventInstant::Musical(musical) => {
+                EventInstant::AtClockMusical(musical) => {
                     self.num_scheduled_musical_events += 1;
                     node_data.num_scheduled_musical_events += 1;
 
@@ -165,12 +181,11 @@ impl EventScheduler {
                 }
             };
 
-            if !self.scheduled_events_need_sorting {
-                if let Some((_, last_instant)) = self.sorted_event_buffer_indices.last() {
-                    if time_samples < *last_instant {
-                        self.scheduled_events_need_sorting = true;
-                    }
-                }
+            if !self.scheduled_events_need_sorting
+                && let Some((_, last_instant)) = self.sorted_event_buffer_indices.last()
+                && time_samples < *last_instant
+            {
+                self.scheduled_events_need_sorting = true;
             }
 
             self.scheduled_event_arena[slot as usize] = Some(ScheduledEventEntry {
@@ -186,17 +201,19 @@ impl EventScheduler {
         if self.immediate_event_buffer.len() == self.immediate_event_buffer_capacity {
             match self.buffer_out_of_space_mode {
                 BufferOutOfSpaceMode::AllocateOnAudioThread => {
-                    let _ = logger.try_error("Firewheel immediate event buffer is full! Please increase capacity to avoid audio glitches.");
+                    let _ = logger.try_error("Firewheel immediate event buffer is full! Please increase FirewheelConfig::immediate_event_capacity to avoid audio glitches.");
 
                     self.immediate_event_buffer
                         .reserve(self.immediate_event_buffer_capacity);
                     self.immediate_event_buffer_capacity *= 2;
                 }
                 BufferOutOfSpaceMode::Panic => {
-                    panic!("Firewheel immediate event buffer is full! Please increase buffer capacity.");
+                    panic!(
+                        "Firewheel immediate event buffer is full! Please increase FirewheelConfig::immediate_event_capacity."
+                    );
                 }
                 BufferOutOfSpaceMode::DropEvents => {
-                    let _ = logger.try_error("Firewheel immediate event buffer is full and event was dropped! Please increase capacity.");
+                    let _ = logger.try_error("Firewheel immediate event buffer is full and event was dropped! Please increase FirewheelConfig::immediate_event_capacity.");
                     return;
                 }
             }
@@ -279,7 +296,7 @@ impl EventScheduler {
             for (slot, time_samples) in self.sorted_event_buffer_indices.iter_mut() {
                 let event = self.scheduled_event_arena[*slot as usize].as_ref().unwrap();
 
-                if let Some(EventInstant::Musical(musical)) = event.event.time {
+                if let Some(EventInstant::AtClockMusical(musical)) = event.event.time {
                     *time_samples = sync_info.transport.musical_to_samples(
                         musical,
                         sync_info.transport_start,
@@ -292,7 +309,7 @@ impl EventScheduler {
             for (slot, time_samples) in self.sorted_event_buffer_indices.iter_mut() {
                 let event = self.scheduled_event_arena[*slot as usize].as_ref().unwrap();
 
-                if let Some(EventInstant::Musical(_)) = event.event.time {
+                if let Some(EventInstant::AtClockMusical(_)) = event.event.time {
                     // Set to `MAX` to effectively de-schedule the event.
                     *time_samples = InstantSamples::MAX;
                 }
@@ -400,10 +417,10 @@ impl EventScheduler {
             self.sorted_event_buffer_indices.retain(|(slot, _)| {
                 let event = self.scheduled_event_arena[*slot as usize].as_ref().unwrap();
 
-                if let Some(node_id) = msg.node_id {
-                    if event.event.node_id != node_id {
-                        return true;
-                    }
+                if let Some(node_id) = msg.node_id
+                    && event.event.node_id != node_id
+                {
+                    return true;
                 }
                 // Else `None` means to remove scheduled events for all nodes.
 
@@ -557,28 +574,53 @@ impl EventScheduler {
         extra: &mut ProcExtra,
         proc_event_queue: &mut Vec<ProcEventsIndex>,
         mut proc_buffers: ProcBuffers,
-        mut on_sub_chunk: impl FnMut(
-            SubChunkInfo,
-            &mut NodeEntry,
-            &mut ProcInfo,
-            &mut ProcBuffers,
-            &mut ProcEvents,
-            &mut ProcExtra,
-        ),
+        mut on_sub_chunk: impl FnMut(ProcessSubChunkInfo),
     ) {
         let push_event = |node_event_queue: &mut Vec<ProcEventsIndex>,
+                          immediate_event_buffer: &[Option<NodeEvent>],
+                          #[cfg(feature = "scheduled_events")]
+                          scheduled_event_arena: &[Option<
+            ScheduledEventEntry,
+        >],
                           event: ProcEventsIndex,
-                          logger: &mut RealtimeLogger| {
+                          logger: &mut RealtimeLogger,
+                          set_bypassed: &mut Option<bool>| {
+            match event {
+                ProcEventsIndex::Immediate(i) => {
+                    if let Some(event) = immediate_event_buffer
+                        .get(i as usize)
+                        .and_then(|e| e.as_ref())
+                        && let NodeEventType::SetBypassed(bypassed) = &event.event
+                    {
+                        *set_bypassed = Some(*bypassed);
+                        return;
+                    }
+                }
+                #[cfg(feature = "scheduled_events")]
+                ProcEventsIndex::Scheduled(i) => {
+                    if let Some(event) = scheduled_event_arena
+                        .get(i as usize)
+                        .and_then(|e| e.as_ref())
+                        && let NodeEventType::SetBypassed(bypassed) = &event.event.event
+                    {
+                        *set_bypassed = Some(*bypassed);
+                        return;
+                    }
+                }
+            }
+
             if node_event_queue.len() == node_event_queue.capacity() {
                 match self.buffer_out_of_space_mode {
                     BufferOutOfSpaceMode::AllocateOnAudioThread => {
-                        let _ = logger.try_error("Firewheel event queue is full! Please increase capacity to avoid audio glitches.");
+                        let _ = logger.try_error("Firewheel event queue is full! Please increase FirewheelConfig::event_queue_capacity to avoid audio glitches.");
                     }
                     BufferOutOfSpaceMode::Panic => {
-                        panic!("Firewheel event queue is full! Please increase buffer capacity.");
+                        panic!(
+                            "Firewheel event queue is full! Please increase FirewheelConfig::event_queue_capacity."
+                        );
                     }
                     BufferOutOfSpaceMode::DropEvents => {
-                        let _ = logger.try_error("Firewheel event queue is full and event was dropped! Please increase buffer capacity.");
+                        let _ = logger.try_error("Firewheel event queue is full and event was dropped! Please increase FirewheelConfig::event_queue_capacity.");
                     }
                 }
             }
@@ -596,6 +638,8 @@ impl EventScheduler {
         while frames_processed < block_frames {
             #[allow(unused_mut)]
             let mut sub_chunk_frames = block_frames - frames_processed;
+
+            let mut set_bypassed: Option<bool> = None;
 
             // Add scheduled events to the processing queue.
             #[cfg(feature = "scheduled_events")]
@@ -632,8 +676,12 @@ impl EventScheduler {
                     // sub-chunk, add it to the processing queue.
                     push_event(
                         proc_event_queue,
+                        &self.immediate_event_buffer,
+                        #[cfg(feature = "scheduled_events")]
+                        &self.scheduled_event_arena,
                         ProcEventsIndex::Scheduled(slot),
                         &mut extra.logger,
+                        &mut set_bypassed,
                     );
                 } else {
                     // Else set the length of this sub-chunk to process up to this event.
@@ -664,8 +712,12 @@ impl EventScheduler {
             {
                 push_event(
                     proc_event_queue,
+                    &self.immediate_event_buffer,
+                    #[cfg(feature = "scheduled_events")]
+                    &self.scheduled_event_arena,
                     ProcEventsIndex::Immediate(*clump_event_start_i),
                     &mut extra.logger,
+                    &mut set_bypassed,
                 );
 
                 node_entry.event_data.num_immediate_events -= 1;
@@ -683,8 +735,12 @@ impl EventScheduler {
                         if event.node_id == node_id {
                             push_event(
                                 proc_event_queue,
+                                &self.immediate_event_buffer,
+                                #[cfg(feature = "scheduled_events")]
+                                &self.scheduled_event_arena,
                                 ProcEventsIndex::Immediate(event_i as u32),
                                 &mut extra.logger,
+                                &mut set_bypassed,
                             );
 
                             node_entry.event_data.num_immediate_events -= 1;
@@ -712,17 +768,16 @@ impl EventScheduler {
                 proc_event_queue,
             );
 
-            (on_sub_chunk)(
-                SubChunkInfo {
-                    sub_chunk_range: frames_processed..frames_processed + sub_chunk_frames,
-                    sub_clock_samples,
-                },
+            (on_sub_chunk)(ProcessSubChunkInfo {
+                sub_chunk_range: frames_processed..frames_processed + sub_chunk_frames,
+                sub_clock_samples,
                 node_entry,
                 info,
-                &mut proc_buffers,
-                &mut node_event_list,
+                proc_buffers: &mut proc_buffers,
+                events: &mut node_event_list,
                 extra,
-            );
+                set_bypassed,
+            });
 
             // Ensure that all `ArcGc`s have been cleaned up.
             for event in node_event_list.drain() {
@@ -739,8 +794,12 @@ impl EventScheduler {
 
                 push_event(
                     proc_event_queue,
+                    &self.immediate_event_buffer,
+                    #[cfg(feature = "scheduled_events")]
+                    &self.scheduled_event_arena,
                     ProcEventsIndex::Scheduled(slot),
                     &mut extra.logger,
+                    &mut set_bypassed,
                 );
             }
 
@@ -798,7 +857,7 @@ impl EventScheduler {
     fn extend_scheduled_event_buffer(&mut self, logger: &mut RealtimeLogger) -> bool {
         match self.buffer_out_of_space_mode {
             BufferOutOfSpaceMode::AllocateOnAudioThread => {
-                let _ = logger.try_error("Firewheel scheduled event buffer is full! Please increase capacity to avoid audio glitches.");
+                let _ = logger.try_error("Firewheel scheduled event buffer is full! Please increase FirewheelConfig::scheduled_event_capacity to avoid audio glitches.");
 
                 let old_len = self.scheduled_event_arena.len();
 
@@ -814,15 +873,26 @@ impl EventScheduler {
             }
             BufferOutOfSpaceMode::Panic => {
                 panic!(
-                    "Firewheel scheduled event buffer is full! Please increase buffer capactiy."
+                    "Firewheel scheduled event buffer is full! Please increase FirewheelConfig::scheduled_event_capacity."
                 );
             }
             BufferOutOfSpaceMode::DropEvents => {
-                let _ = logger.try_error("Firewheel scheduled event buffer is full and event was dropped! Please increase capacity.");
+                let _ = logger.try_error("Firewheel scheduled event buffer is full and event was dropped! Please increase FirewheelConfig::scheduled_event_capacity.");
                 true
             }
         }
     }
+}
+
+pub(super) struct ProcessSubChunkInfo<'a, 'b, 'c, 'd> {
+    pub sub_chunk_range: Range<usize>,
+    pub sub_clock_samples: InstantSamples,
+    pub node_entry: &'a mut NodeEntry,
+    pub info: &'a mut ProcInfo,
+    pub proc_buffers: &'a mut ProcBuffers<'b, 'c>,
+    pub events: &'a mut ProcEvents<'d>,
+    pub extra: &'a mut ProcExtra,
+    pub set_bypassed: Option<bool>,
 }
 
 pub(super) struct NodeEventSchedulerData {
@@ -861,9 +931,4 @@ impl NodeEventSchedulerData {
             is_pre_process,
         }
     }
-}
-
-pub(super) struct SubChunkInfo {
-    pub sub_chunk_range: Range<usize>,
-    pub sub_clock_samples: InstantSamples,
 }

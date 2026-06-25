@@ -1,6 +1,6 @@
+use firewheel_core::node::NodeError;
 use firewheel_core::{
     channel_config::{ChannelConfig, ChannelCount},
-    event::ProcEvents,
     node::{
         AudioNode, AudioNodeInfo, AudioNodeProcessor, ConstructProcessorContext, EmptyConfig,
         ProcBuffers, ProcExtra, ProcInfo, ProcessStatus,
@@ -17,21 +17,21 @@ pub struct StereoToMonoNode;
 impl AudioNode for StereoToMonoNode {
     type Configuration = EmptyConfig;
 
-    fn info(&self, _config: &Self::Configuration) -> AudioNodeInfo {
-        AudioNodeInfo::new()
+    fn info(&self, _config: &Self::Configuration) -> Result<AudioNodeInfo, NodeError> {
+        Ok(AudioNodeInfo::new()
             .debug_name("stereo_to_mono")
             .channel_config(ChannelConfig {
                 num_inputs: ChannelCount::STEREO,
                 num_outputs: ChannelCount::MONO,
-            })
+            }))
     }
 
     fn construct_processor(
         &self,
         _config: &Self::Configuration,
         _cx: ConstructProcessorContext,
-    ) -> impl AudioNodeProcessor {
-        StereoToMonoProcessor
+    ) -> Result<impl AudioNodeProcessor, NodeError> {
+        Ok(StereoToMonoProcessor)
     }
 }
 
@@ -42,13 +42,9 @@ impl AudioNodeProcessor for StereoToMonoProcessor {
         &mut self,
         info: &ProcInfo,
         buffers: ProcBuffers,
-        _events: &mut ProcEvents,
         _extra: &mut ProcExtra,
     ) -> ProcessStatus {
-        if info.in_silence_mask.all_channels_silent(2)
-            || buffers.inputs.len() < 2
-            || buffers.outputs.is_empty()
-        {
+        if info.in_silence_mask.all_channels_silent(2) {
             return ProcessStatus::ClearAllOutputs;
         }
 

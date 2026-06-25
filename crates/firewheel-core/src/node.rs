@@ -1,4 +1,6 @@
 use core::any::TypeId;
+use core::error::Error;
+use core::fmt;
 use core::marker::PhantomData;
 use core::ops::Range;
 use core::time::Duration;
@@ -12,16 +14,16 @@ use bevy_platform::collections::hash_map::{Entry, HashMap};
 #[cfg(not(feature = "std"))]
 use bevy_platform::prelude::{Box, Vec};
 
-use crate::dsp::buffer::ChannelBuffer;
+use crate::dsp::buffer::ConstSequentialBuffer;
 use crate::dsp::volume::is_buffer_silent;
 use crate::log::RealtimeLogger;
 use crate::mask::{ConnectedMask, ConstantMask, MaskType, SilenceMask};
 use crate::{
+    StreamInfo,
     channel_config::{ChannelConfig, ChannelCount},
     clock::{DurationSamples, InstantSamples, InstantSeconds},
     dsp::declick::DeclickValues,
     event::{NodeEvent, NodeEventType, ProcEvents},
-    StreamInfo,
 };
 
 #[cfg(feature = "scheduled_events")]
@@ -46,9 +48,40 @@ impl Default for NodeID {
     }
 }
 
+/// Trait-based catchall error type for node trait methods
+#[derive(Debug)]
+pub struct NodeError(pub Box<dyn Error>);
+
+impl NodeError {
+    pub const fn from_boxed(error: Box<dyn Error>) -> Self {
+        Self(error)
+    }
+}
+
+impl<E> From<E> for NodeError
+where
+    E: Error + 'static,
+{
+    fn from(err: E) -> Self {
+        NodeError(Box::new(err))
+    }
+}
+
+impl fmt::Display for NodeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Node Error: {}", self.0)
+    }
+}
+
+impl From<NodeError> for Box<dyn Error> {
+    fn from(value: NodeError) -> Self {
+        value.0
+    }
+}
+
 /// Information about an [`AudioNode`].
 ///
-/// This struct enforces the use of the builder pattern for future-proofness, as
+/// This struct enforces the use of the builder pattern for future-proof-ness, as
 /// it is likely that more fields will be added in the future.
 #[derive(Debug)]
 pub struct AudioNodeInfo {
@@ -57,6 +90,7 @@ pub struct AudioNodeInfo {
     call_update_method: bool,
     custom_state: Option<Box<dyn Any>>,
     latency_frames: u32,
+    in_place_buffers: bool,
 }
 
 impl AudioNodeInfo {
@@ -71,6 +105,7 @@ impl AudioNodeInfo {
             call_update_method: false,
             custom_state: None,
             latency_frames: 0,
+            in_place_buffers: false,
         }
     }
 
@@ -130,6 +165,23 @@ impl AudioNodeInfo {
         self.latency_frames = latency_frames;
         self
     }
+
+    /// If set to `true`, then the input buffers will be merged into the output
+    /// buffers. This may improve performance in cases where this node is commonly used
+    /// in a serial chain such as when in a node pool.
+    ///
+    /// If the number of input channels is greater than the number of output channels,
+    /// then the input buffers passed into [`AudioNodeProcessor::process`] will contain
+    /// ONLY the input buffers in the range `[num_outputs_in_config..num_inputs_in_config]`.
+    /// Otherwise, the number of input buffers will be 0.
+    ///
+    /// Note, this currently doesn't improve performance. But if and when the scheduler
+    /// is updated to support in-place buffer processing in a future version, then it
+    /// will.
+    pub const fn in_place_buffers(mut self, in_place_buffers: bool) -> Self {
+        self.in_place_buffers = in_place_buffers;
+        self
+    }
 }
 
 impl Default for AudioNodeInfo {
@@ -146,6 +198,7 @@ impl From<AudioNodeInfo> for AudioNodeInfoInner {
             call_update_method: value.call_update_method,
             custom_state: value.custom_state,
             latency_frames: value.latency_frames,
+            in_place_buffers: value.in_place_buffers,
         }
     }
 }
@@ -158,6 +211,7 @@ pub struct AudioNodeInfoInner {
     pub call_update_method: bool,
     pub custom_state: Option<Box<dyn Any>>,
     pub latency_frames: u32,
+    pub in_place_buffers: bool,
 }
 
 /// A trait representing a node in a Firewheel audio graph.
@@ -219,7 +273,7 @@ pub trait AudioNode {
     /// Get information about this node.
     ///
     /// This method is only called once after the node is added to the audio graph.
-    fn info(&self, configuration: &Self::Configuration) -> AudioNodeInfo;
+    fn info(&self, configuration: &Self::Configuration) -> Result<AudioNodeInfo, NodeError>;
 
     /// Construct a realtime processor for this node.
     ///
@@ -230,7 +284,7 @@ pub trait AudioNode {
         &self,
         configuration: &Self::Configuration,
         cx: ConstructProcessorContext,
-    ) -> impl AudioNodeProcessor;
+    ) -> Result<impl AudioNodeProcessor, NodeError>;
 
     /// If [`AudioNodeInfo::call_update_method`] was set to `true`, then the Firewheel
     /// context will call this method on every update cycle.
@@ -368,13 +422,16 @@ pub trait DynAudioNode {
     /// Get information about this node.
     ///
     /// This method is only called once after the node is added to the audio graph.
-    fn info(&self) -> AudioNodeInfo;
+    fn info(&self) -> Result<AudioNodeInfo, NodeError>;
 
     /// Construct a realtime processor for this node.
     ///
     /// * `cx` - A context for interacting with the Firewheel context. This context
     ///   also includes information about the audio stream.
-    fn construct_processor(&self, cx: ConstructProcessorContext) -> Box<dyn AudioNodeProcessor>;
+    fn construct_processor(
+        &self,
+        cx: ConstructProcessorContext,
+    ) -> Result<Box<dyn AudioNodeProcessor>, NodeError>;
 
     /// If [`AudioNodeInfo::call_update_method`] was set to `true`, then the Firewheel
     /// context will call this method on every update cycle.
@@ -403,15 +460,18 @@ impl<T: AudioNode> Constructor<T, T::Configuration> {
 }
 
 impl<T: AudioNode> DynAudioNode for Constructor<T, T::Configuration> {
-    fn info(&self) -> AudioNodeInfo {
+    fn info(&self) -> Result<AudioNodeInfo, NodeError> {
         self.constructor.info(&self.configuration)
     }
 
-    fn construct_processor(&self, cx: ConstructProcessorContext) -> Box<dyn AudioNodeProcessor> {
-        Box::new(
+    fn construct_processor(
+        &self,
+        cx: ConstructProcessorContext,
+    ) -> Result<Box<dyn AudioNodeProcessor>, NodeError> {
+        Ok(Box::new(
             self.constructor
-                .construct_processor(&self.configuration, cx),
-        )
+                .construct_processor(&self.configuration, cx)?,
+        ))
     }
 
     fn update(&mut self, cx: UpdateContext) {
@@ -422,26 +482,70 @@ impl<T: AudioNode> DynAudioNode for Constructor<T, T::Configuration> {
 /// The trait describing the realtime processor counterpart to an
 /// audio node.
 pub trait AudioNodeProcessor: 'static + Send {
-    /// Process the given block of audio. Only process data in the
-    /// buffers up to `samples`.
+    /// Called when there are new events for this node to process.
+    ///
+    /// This is called once before the first call to `process`, and after that
+    /// it will be called whenever there are new events (including when the
+    /// node is bypassed).
+    ///
+    /// Unless this node is bypassed, then [`AudioNodeProcessor::process`] will be
+    /// called immediately after.
+    ///
+    /// * `info` - Information about this processing block.
+    /// * `events` - A list of events for this node to process.
+    /// * `extra` - Additional buffers and utilities.
+    ///
+    /// This is always called in a realtime thread, so do not perform any
+    /// realtime-unsafe operations.
+    fn events(&mut self, info: &ProcInfo, events: &mut ProcEvents, extra: &mut ProcExtra) {
+        let _ = info;
+        let _ = events;
+        let _ = extra;
+    }
+
+    /// Called when the node has been fully bypassed/un-bypassed.
+    ///
+    /// The Firewheel processor automatically handles bypass declicking, so
+    /// there is no need to handle that manually.
+    ///
+    /// This is always called in a realtime thread, so do not perform any
+    /// realtime-unsafe operations.
+    fn bypassed(&mut self, bypassed: bool) {
+        let _ = bypassed;
+    }
+
+    /// Process the given block of audio.
     ///
     /// * `info` - Information about this processing block.
     /// * `buffers` - The buffers of data to process.
-    /// * `events` - A list of events for this node to process.
     /// * `extra` - Additional buffers and utilities.
     ///
     /// WARNING: Audio nodes *MUST* either completely fill all output buffers
     /// with data, or return [`ProcessStatus::ClearAllOutputs`]/[`ProcessStatus::Bypass`].
-    /// Failing to do this will result in audio glitches.
+    /// Failing to do this will result in audio glitches. If using
+    /// [`AudioNodeInfo::in_place_buffers`], then the output buffers in the
+    /// range `[0..num_inputs_in_config.min(num_outputs_in_config)]` do not
+    /// need to be filled with data.
+    ///
+    /// This is always called in a realtime thread, so do not perform any
+    /// realtime-unsafe operations.
     fn process(
         &mut self,
         info: &ProcInfo,
         buffers: ProcBuffers,
-        events: &mut ProcEvents,
         extra: &mut ProcExtra,
-    ) -> ProcessStatus;
+    ) -> ProcessStatus {
+        let _ = info;
+        let _ = buffers;
+        let _ = extra;
+
+        ProcessStatus::Bypass
+    }
 
     /// Called when the audio stream has been stopped.
+    ///
+    /// This may or may not be called in a realtime thread, so prefer not
+    /// perform any realtime-unsafe operations.
     fn stream_stopped(&mut self, context: &mut ProcStreamCtx) {
         let _ = context;
     }
@@ -449,7 +553,7 @@ pub trait AudioNodeProcessor: 'static + Send {
     /// Called when a new audio stream has been started after a previous
     /// call to [`AudioNodeProcessor::stream_stopped`].
     ///
-    /// Note, this method gets called on the main thread, not the audio
+    /// This method gets called on the main thread, not the realtime audio
     /// thread. So it is safe to allocate/deallocate here.
     fn new_stream(&mut self, stream_info: &StreamInfo, context: &mut ProcStreamCtx) {
         let _ = stream_info;
@@ -458,20 +562,25 @@ pub trait AudioNodeProcessor: 'static + Send {
 }
 
 impl AudioNodeProcessor for Box<dyn AudioNodeProcessor> {
-    fn new_stream(&mut self, stream_info: &StreamInfo, context: &mut ProcStreamCtx) {
-        self.as_mut().new_stream(stream_info, context)
+    fn events(&mut self, info: &ProcInfo, events: &mut ProcEvents, extra: &mut ProcExtra) {
+        self.as_mut().events(info, events, extra);
+    }
+    fn bypassed(&mut self, bypassed: bool) {
+        self.as_mut().bypassed(bypassed);
     }
     fn process(
         &mut self,
         info: &ProcInfo,
         buffers: ProcBuffers,
-        events: &mut ProcEvents,
         extra: &mut ProcExtra,
     ) -> ProcessStatus {
-        self.as_mut().process(info, buffers, events, extra)
+        self.as_mut().process(info, buffers, extra)
     }
     fn stream_stopped(&mut self, context: &mut ProcStreamCtx) {
         self.as_mut().stream_stopped(context)
+    }
+    fn new_stream(&mut self, stream_info: &StreamInfo, context: &mut ProcStreamCtx) {
+        self.as_mut().new_stream(stream_info, context)
     }
 }
 
@@ -488,7 +597,9 @@ pub struct ProcBuffers<'a, 'b> {
     /// The audio input buffers.
     ///
     /// The number of channels will always equal the [`ChannelConfig::num_inputs`]
-    /// value that was returned in [`AudioNode::info`].
+    /// value that was returned in [`AudioNode::info`]. Except when
+    /// [`AudioNodeInfo::in_place_buffers`] is used, in which case this will contain
+    /// ONLY the input buffers in the range `[num_outputs_in_config..num_inputs_in_config]`.
     ///
     /// Each channel slice will have a length of [`ProcInfo::frames`].
     pub inputs: &'a [&'b [f32]],
@@ -497,7 +608,10 @@ pub struct ProcBuffers<'a, 'b> {
     ///
     /// WARNING: The node *MUST* either completely fill all output buffers
     /// with data, or return [`ProcessStatus::ClearAllOutputs`]/[`ProcessStatus::Bypass`].
-    /// Failing to do this will result in audio glitches.
+    /// Failing to do this will result in audio glitches. If using
+    /// [`AudioNodeInfo::in_place_buffers`], then the output buffers in the
+    /// range `[0..num_inputs_in_config.min(num_outputs_in_config)]` do not
+    /// need to be filled with data.
     ///
     /// The number of channels will always equal the [`ChannelConfig::num_outputs`]
     /// value that was returned in [`AudioNode::info`].
@@ -511,16 +625,16 @@ pub struct ProcBuffers<'a, 'b> {
 }
 
 impl<'a, 'b> ProcBuffers<'a, 'b> {
-    /// Thouroughly checks if all output buffers contain silence (as in all
-    /// samples have an absolute amplitude less than or equal to `amp_epsilon`).
+    /// Thoroughly checks if all output buffers contain silence (as in all
+    /// samples have an absolute amplitude less than or equal to `min_amp`).
     ///
     /// If all buffers are silent, then [`ProcessStatus::ClearAllOutputs`] will
     /// be returned. Otherwise, [`ProcessStatus::OutputsModified`] will be
     /// returned.
-    pub fn check_for_silence_on_outputs(&self, amp_epsilon: f32) -> ProcessStatus {
+    pub fn check_for_silence_on_outputs(&self, min_amp: f32) -> ProcessStatus {
         let mut silent = true;
         for buffer in self.outputs.iter() {
-            if !is_buffer_silent(buffer, amp_epsilon) {
+            if !is_buffer_silent(buffer, min_amp) {
                 silent = false;
                 break;
             }
@@ -541,7 +655,7 @@ pub struct ProcExtra {
     /// Each buffer has a length of [`StreamInfo::max_block_frames`]. These
     /// buffers are shared across all nodes, so assume that they contain junk
     /// data.
-    pub scratch_buffers: ChannelBuffer<f32, NUM_SCRATCH_BUFFERS>,
+    pub scratch_buffers: ConstSequentialBuffer<f32, NUM_SCRATCH_BUFFERS>,
 
     /// A buffer of values that linearly ramp up/down between `0.0` and `1.0`
     /// which can be used to implement efficient declicking when
@@ -616,12 +730,19 @@ pub struct ProcInfo {
     /// Firewheel context was first started.
     ///
     /// Note, this value does *NOT* account for any output underflows
-    /// (underruns) that may have occured.
+    /// (underruns) that may have occurred.
     ///
     /// Note, generally this value will always count up, but there may be
     /// a few edge cases that cause this value to be less than the previous
     /// block, such as when the sample rate of the stream has been changed.
     pub clock_samples: InstantSamples,
+
+    /// The reciprocal of the total amount of seconds that the CPU can
+    /// spend in this call to the Firewheel Processor's process method
+    /// before underruns will occur.
+    ///
+    /// This can be used for performance profiling.
+    pub total_cpu_seconds_recip: f64,
 
     /// The duration between when the stream was started an when the
     /// Firewheel processor's `process` method was called.
@@ -632,7 +753,7 @@ pub struct ProcInfo {
     /// Flags indicating the current status of the audio stream
     pub stream_status: StreamStatus,
 
-    /// If an output underflow (underrun) occured, then this will contain
+    /// If an output underflow (underrun) occurred, then this will contain
     /// an estimate for the number of frames (samples in a single channel
     /// of audio) that were dropped.
     ///
@@ -643,6 +764,16 @@ pub struct ProcInfo {
     ///
     /// If an underrun did not occur, then this will be `0`.
     pub dropped_frames: u32,
+
+    /// The estimated time between when this process loop was called and
+    /// when the data will be delivered to the output device for playback.
+    ///
+    /// If the audio backend does not provide this information, then this
+    /// will be `None`.
+    pub process_to_playback_delay: Option<Duration>,
+
+    /// If the node has just been un-bypassed, then this will be `true`.
+    pub did_just_unbypass: bool,
 
     /// Information about the musical transport.
     ///
@@ -658,7 +789,7 @@ impl ProcInfo {
     /// have been processed since this Firewheel context was first started.
     ///
     /// Note, this value does *NOT* account for any output underflows
-    /// (underruns) that may have occured.
+    /// (underruns) that may have occurred.
     ///
     /// Note, generally this value will always count up, but there may be
     /// a few edge cases that cause this value to be less than the previous
@@ -770,7 +901,7 @@ pub struct TransportInfo {
     /// The current transport.
     pub transport: MusicalTransport,
 
-    /// The instant that `MusicaltTime::ZERO` occured in units of
+    /// The instant that `MusicaltTime::ZERO` occurred in units of
     /// `ClockSamples`.
     ///
     /// If the transport is not currently playing, then this will be `None`.
@@ -802,11 +933,14 @@ bitflags::bitflags! {
     pub struct StreamStatus: u32 {
         /// Some input data was discarded because of an overflow condition
         /// at the audio driver.
-        const INPUT_OVERFLOW = 0b01;
+        const INPUT_OVERFLOW = 0b001;
 
         /// The output buffer ran low, likely producing a break in the
         /// output sound. (This is also known as an "underrun").
-        const OUTPUT_UNDERFLOW = 0b10;
+        const OUTPUT_UNDERFLOW = 0b010;
+
+        /// The stream was closed (i.e. because a microphone was unplugged).
+        const CLOSED = 0b100;
     }
 }
 
@@ -827,14 +961,20 @@ pub enum ProcessStatus {
     ///
     /// WARNING: The node must fill all audio audio output buffers
     /// completely with data when returning this process status.
-    /// Failing to do so will result in audio glitches.
+    /// Failing to do so will result in audio glitches. If using
+    /// [`AudioNodeInfo::in_place_buffers`], then the output buffers
+    /// in the range `[0..num_inputs_in_config.min(num_outputs_in_config)]`
+    /// do not need to be filled with data.
     OutputsModified,
     /// All output buffers were filled with data. Additionally,
     /// a constant/silence mask is provided for optimizations.
     ///
     /// WARNING: The node must fill all audio audio output buffers
     /// completely with data when returning this process status.
-    /// Failing to do so will result in audio glitches.
+    /// Failing to do so will result in audio glitches. If using
+    /// [`AudioNodeInfo::in_place_buffers`], then the output buffers
+    /// in the range `[0..num_inputs_in_config.min(num_outputs_in_config)]`
+    /// do not need to be filled with data.
     ///
     /// WARNING: Incorrectly marking a channel as containing
     /// silence/constant values when it doesn't will result in audio
@@ -849,7 +989,10 @@ impl ProcessStatus {
     ///
     /// WARNING: The node must fill all audio audio output buffers
     /// completely with data when returning this process status.
-    /// Failing to do so will result in audio glitches.
+    /// Failing to do so will result in audio glitches. If using
+    /// [`AudioNodeInfo::in_place_buffers`], then the output buffers
+    /// in the range `[0..num_inputs_in_config.min(num_outputs_in_config)]`
+    /// do not need to be filled with data.
     ///
     /// WARNING: Incorrectly marking a channel as containing
     /// silence when it doesn't will result in audio glitches.
@@ -864,7 +1007,10 @@ impl ProcessStatus {
     ///
     /// WARNING: The node must fill all audio audio output buffers
     /// completely with data when returning this process status.
-    /// Failing to do so will result in audio glitches.
+    /// Failing to do so will result in audio glitches. If using
+    /// [`AudioNodeInfo::in_place_buffers`], then the output buffers
+    /// in the range `[0..num_inputs_in_config.min(num_outputs_in_config)]`
+    /// do not need to be filled with data.
     ///
     /// WARNING: Incorrectly marking a channel as containing
     /// constant values when it doesn't will result in audio

@@ -1,3 +1,4 @@
+use firewheel_core::node::NodeError;
 use firewheel_core::{
     channel_config::{ChannelConfig, ChannelCount, NonZeroChannelCount},
     diff::{Diff, Patch},
@@ -5,7 +6,7 @@ use firewheel_core::{
         fade::FadeCurve,
         filter::smoothing_filter::DEFAULT_SMOOTH_SECONDS,
         mix::Mix,
-        volume::{Volume, DEFAULT_AMP_EPSILON},
+        volume::{DEFAULT_MIN_AMP, Volume},
     },
     event::ProcEvents,
     mask::{MaskType, SilenceMask},
@@ -70,9 +71,11 @@ pub struct MixNode {
 
     /// The time in seconds of the internal smoothing filter.
     ///
-    /// By default this is set to `0.015` (15ms).
+    /// By default this is set to `0.023` (23ms). This value is chosen to be
+    /// roughly equal to a typical block size of 1024 samples (23 ms) to
+    /// eliminate stair-stepping for most games.
     pub smooth_seconds: f32,
-    /// If the resutling gain (in raw amplitude, not decibels) is less
+    /// If the resulting gain (in raw amplitude, not decibels) is less
     /// than or equal to this value, then the gain will be clamped to
     /// `0.0` (silence).
     ///
@@ -87,7 +90,7 @@ impl MixNode {
             mix,
             fade_curve: FadeCurve::EqualPower3dB,
             smooth_seconds: DEFAULT_SMOOTH_SECONDS,
-            min_gain: DEFAULT_AMP_EPSILON,
+            min_gain: DEFAULT_MIN_AMP,
         }
     }
 
@@ -97,7 +100,7 @@ impl MixNode {
             mix,
             fade_curve: FadeCurve::EqualPower3dB,
             smooth_seconds: DEFAULT_SMOOTH_SECONDS,
-            min_gain: DEFAULT_AMP_EPSILON,
+            min_gain: DEFAULT_MIN_AMP,
         }
     }
 
@@ -124,8 +127,8 @@ impl MixNode {
         self.volume = Volume::Decibels(decibels);
     }
 
-    pub fn compute_gains(&self, amp_epsilon: f32) -> (f32, f32) {
-        let global_gain = self.volume.amp_clamped(amp_epsilon);
+    pub fn compute_gains(&self, min_amp: f32) -> (f32, f32) {
+        let global_gain = self.volume.amp_clamped(min_amp);
 
         let (mut gain_0, mut gain_1) = self.mix.compute_gains(self.fade_curve);
 
@@ -150,7 +153,7 @@ impl Default for MixNode {
             mix: Mix::FULLY_FIRST,
             fade_curve: FadeCurve::default(),
             smooth_seconds: DEFAULT_SMOOTH_SECONDS,
-            min_gain: DEFAULT_AMP_EPSILON,
+            min_gain: DEFAULT_MIN_AMP,
         }
     }
 }
@@ -158,10 +161,10 @@ impl Default for MixNode {
 impl AudioNode for MixNode {
     type Configuration = MixNodeConfig;
 
-    fn info(&self, config: &Self::Configuration) -> AudioNodeInfo {
+    fn info(&self, config: &Self::Configuration) -> Result<AudioNodeInfo, NodeError> {
         let num_channels = config.channels.get().get();
 
-        AudioNodeInfo::new()
+        Ok(AudioNodeInfo::new()
             .debug_name("mix")
             .channel_config(ChannelConfig {
                 num_inputs: ChannelCount::new(num_channels * 2).unwrap_or_else(|| {
@@ -171,19 +174,19 @@ impl AudioNode for MixNode {
                     )
                 }),
                 num_outputs: config.channels.get(),
-            })
+            }))
     }
 
     fn construct_processor(
         &self,
         _config: &Self::Configuration,
         cx: ConstructProcessorContext,
-    ) -> impl AudioNodeProcessor {
+    ) -> Result<impl AudioNodeProcessor, NodeError> {
         let min_gain = self.min_gain.max(0.0);
 
         let (gain_0, gain_1) = self.compute_gains(self.min_gain);
 
-        Processor {
+        Ok(Processor {
             gain_0: SmoothedParam::new(
                 gain_0,
                 SmootherConfig {
@@ -202,7 +205,7 @@ impl AudioNode for MixNode {
             ),
             params: *self,
             min_gain,
-        }
+        })
     }
 }
 
@@ -216,13 +219,7 @@ struct Processor {
 }
 
 impl AudioNodeProcessor for Processor {
-    fn process(
-        &mut self,
-        info: &ProcInfo,
-        buffers: ProcBuffers,
-        events: &mut ProcEvents,
-        extra: &mut ProcExtra,
-    ) -> ProcessStatus {
+    fn events(&mut self, info: &ProcInfo, events: &mut ProcEvents, _extra: &mut ProcExtra) {
         let mut updated = false;
         for mut patch in events.drain_patches::<MixNode>() {
             match &mut patch {
@@ -258,7 +255,19 @@ impl AudioNodeProcessor for Processor {
                 self.gain_1.reset_to_target();
             }
         }
+    }
 
+    fn bypassed(&mut self, _bypassed: bool) {
+        self.gain_0.reset_to_target();
+        self.gain_1.reset_to_target();
+    }
+
+    fn process(
+        &mut self,
+        info: &ProcInfo,
+        buffers: ProcBuffers,
+        extra: &mut ProcExtra,
+    ) -> ProcessStatus {
         let channels = buffers.outputs.len();
 
         let gain_0_silent = self.gain_0.has_settled_at_or_below(self.min_gain);
@@ -392,6 +401,9 @@ impl AudioNodeProcessor for Processor {
                         let in0_ch_silent = info.in_silence_mask.is_channel_silent(ch_i);
                         let in1_ch_silent = info.in_silence_mask.is_channel_silent(channels + ch_i);
 
+                        // For some reason clippy doesn't see the third "or" expression and thinks
+                        // this can be simplified.
+                        #[allow(clippy::nonminimal_bool)]
                         let channel_silent = (in0_ch_silent && in1_ch_silent)
                             || (gain_0_silent && in1_ch_silent)
                             || (gain_1_silent && in0_ch_silent);
@@ -427,6 +439,9 @@ impl AudioNodeProcessor for Processor {
                         let in0_ch_silent = info.in_silence_mask.is_channel_silent(ch_i);
                         let in1_ch_silent = info.in_silence_mask.is_channel_silent(channels + ch_i);
 
+                        // For some reason clippy doesn't see the third "or" expression and thinks
+                        // this can be simplified.
+                        #[allow(clippy::nonminimal_bool)]
                         let channel_silent = (in0_ch_silent && in1_ch_silent)
                             || (gain_0_silent && in1_ch_silent)
                             || (gain_1_silent && in0_ch_silent);
@@ -456,7 +471,7 @@ impl AudioNodeProcessor for Processor {
             }
         }
 
-        return ProcessStatus::OutputsModifiedWithMask(MaskType::Silence(out_silence_mask));
+        ProcessStatus::OutputsModifiedWithMask(MaskType::Silence(out_silence_mask))
     }
 
     fn new_stream(

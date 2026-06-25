@@ -1,12 +1,13 @@
 use bevy_platform::sync::{
-    atomic::{AtomicBool, Ordering},
     Arc, Mutex,
+    atomic::{AtomicBool, Ordering},
 };
 use core::{
     num::{NonZeroU32, NonZeroUsize},
     ops::Range,
 };
 
+use firewheel_core::node::NodeError;
 use firewheel_core::{
     channel_config::{ChannelConfig, ChannelCount, NonZeroChannelCount},
     collector::ArcGc,
@@ -69,7 +70,7 @@ impl StreamReaderState {
         self.active_state.is_some() && self.shared_state.stream_active.load(Ordering::Relaxed)
     }
 
-    /// Returns `true` if an underflow occured (due to the output stream
+    /// Returns `true` if an underflow occurred (due to the output stream
     /// running faster than the input stream).
     ///
     /// If this happens excessively in Release mode, you may want to consider
@@ -83,7 +84,7 @@ impl StreamReaderState {
             .swap(false, Ordering::Relaxed)
     }
 
-    /// Returns `true` if an overflow occured (due to the input stream
+    /// Returns `true` if an overflow occurred (due to the input stream
     /// running faster than the output stream).
     ///
     /// If this happens excessively in Release mode, you may want to consider
@@ -236,8 +237,8 @@ impl StreamReaderState {
         )
     }
 
-    /// Discard a certian number of output frames from the buffer. This can be used to
-    /// correct for jitter and avoid excessive overflows and reduce the percieved audible
+    /// Discard a certain number of output frames from the buffer. This can be used to
+    /// correct for jitter and avoid excessive overflows and reduce the perceived audible
     /// glitchiness.
     ///
     /// This will discard `frames.min(self.available_frames())` frames.
@@ -254,7 +255,7 @@ impl StreamReaderState {
     /// Correct for any overflows.
     ///
     /// This returns the number of frames (samples in a single channel of audio) that were
-    /// discarded due to an overflow occurring. If no overflow occured, then `None`
+    /// discarded due to an overflow occurring. If no overflow occurred, then `None`
     /// is returned.
     ///
     /// Note, this method is already automatically called in [`StreamReaderState::read`] and
@@ -312,27 +313,27 @@ impl Drop for StreamReaderState {
 impl AudioNode for StreamReaderNode {
     type Configuration = StreamReaderConfig;
 
-    fn info(&self, config: &Self::Configuration) -> AudioNodeInfo {
-        AudioNodeInfo::new()
+    fn info(&self, config: &Self::Configuration) -> Result<AudioNodeInfo, NodeError> {
+        Ok(AudioNodeInfo::new()
             .debug_name("stream_reader")
             .channel_config(ChannelConfig {
                 num_inputs: config.channels.get(),
                 num_outputs: ChannelCount::ZERO,
             })
-            .custom_state(StreamReaderState::new(config.channels))
+            .custom_state(StreamReaderState::new(config.channels)))
     }
 
     fn construct_processor(
         &self,
         _config: &Self::Configuration,
         cx: ConstructProcessorContext,
-    ) -> impl AudioNodeProcessor {
-        Processor {
+    ) -> Result<impl AudioNodeProcessor, NodeError> {
+        Ok(Processor {
             prod: None,
             shared_state: ArcGc::clone(
                 &cx.custom_state::<StreamReaderState>().unwrap().shared_state,
             ),
-        }
+        })
     }
 }
 

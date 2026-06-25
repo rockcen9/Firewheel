@@ -1,4 +1,5 @@
 use firewheel::{
+    FirewheelContext,
     channel_config::NonZeroChannelCount,
     cpal::CpalStream,
     diff::Memo,
@@ -7,11 +8,9 @@ use firewheel::{
         sampler::SamplerNode,
         triple_buffer::{TripleBufferConfig, TripleBufferNode, TripleBufferState, WindowSize},
     },
-    FirewheelContext,
 };
-use symphonium::SymphoniumLoader;
 
-pub const SAMPLE_PATH: &'static str = "assets/test_files/bird-sound.wav";
+pub const SAMPLE_PATH: &str = "assets/test_files/bird-sound.wav";
 
 pub struct AudioSystem {
     cx: FirewheelContext,
@@ -23,6 +22,7 @@ pub struct AudioSystem {
     pub triple_buffer_params: Memo<TripleBufferNode>,
     pub triple_buffer_node_id: NodeID,
     pub triple_buffer_state: TripleBufferState,
+    pub triple_buffer_bypassed: bool,
 }
 
 impl AudioSystem {
@@ -31,33 +31,42 @@ impl AudioSystem {
         let stream = CpalStream::new(&mut cx, Default::default()).unwrap();
 
         let sample_rate = cx.stream_info().unwrap().sample_rate;
-        let mut loader = SymphoniumLoader::new();
         let graph_out = cx.graph_out_node_id();
 
-        let sample = firewheel::load_audio_file(
-            &mut loader,
+        let probed = symphonium::probe_from_file(
             SAMPLE_PATH,
-            Some(sample_rate),
-            Default::default(),
+            None, // Custom container probe
         )
-        .unwrap()
-        .into_dyn_resource();
+        .unwrap();
+        let sample = firewheel::dyn_symphonium_resource(
+            symphonium::decode(
+                probed,
+                &symphonium::DecodeConfig::default(),
+                Some(sample_rate), // target sample rate
+                None,              // An optional cache
+                None,              // Custom codec registry
+            )
+            .unwrap(),
+        );
 
-        let mut sampler_params = SamplerNode::default();
-        sampler_params.set_sample(sample);
-        let sampler_node_id = cx.add_node(sampler_params.clone(), None);
+        let sampler_params = SamplerNode::default();
+        let sampler_node_id = cx
+            .add_node(sampler_params, None)
+            .expect("Sampler node should construct without error");
+        cx.queue_event_for(sampler_node_id, SamplerNode::set_dyn_sample_event(sample));
 
         let triple_buffer_params = TripleBufferNode {
             window_size: WindowSize::Samples(window_size),
-            enabled: true,
         };
-        let triple_buffer_node_id = cx.add_node(
-            triple_buffer_params.clone(),
-            Some(TripleBufferConfig {
-                max_window_size: WindowSize::Samples(2048),
-                channels: NonZeroChannelCount::STEREO,
-            }),
-        );
+        let triple_buffer_node_id = cx
+            .add_node(
+                triple_buffer_params,
+                Some(TripleBufferConfig {
+                    max_window_size: WindowSize::Samples(2048),
+                    channels: NonZeroChannelCount::STEREO,
+                }),
+            )
+            .expect("Triple buffer node should construct without error");
 
         cx.connect(sampler_node_id, graph_out, &[(0, 0), (1, 1)], false)
             .unwrap();
@@ -82,6 +91,7 @@ impl AudioSystem {
             triple_buffer_params: Memo::new(triple_buffer_params),
             triple_buffer_node_id,
             triple_buffer_state,
+            triple_buffer_bypassed: false,
         }
     }
 
@@ -91,10 +101,10 @@ impl AudioSystem {
             .update_memo(&mut self.cx.event_queue(self.sampler_node_id));
     }
 
-    pub fn set_enabled(&mut self, enabled: bool) {
-        self.triple_buffer_params.enabled = enabled;
-        self.triple_buffer_params
-            .update_memo(&mut self.cx.event_queue(self.triple_buffer_node_id));
+    pub fn set_bypassed(&mut self, bypassed: bool) {
+        self.triple_buffer_bypassed = bypassed;
+        self.cx
+            .queue_bypassed_for(self.triple_buffer_node_id, bypassed);
     }
 
     pub fn set_window_size(&mut self, window_size: u32) {
@@ -105,22 +115,23 @@ impl AudioSystem {
 
     pub fn update(&mut self) {
         // Update the firewheel context.
-        // This must be called reguarly (i.e. once every frame).
+        // This must be called regularly (i.e. once every frame).
         if let Err(e) = self.cx.update() {
             tracing::error!("{:?}", &e);
         }
 
-        if let Err(e) = self.stream.poll_status() {
-            tracing::error!("{:?}", &e);
+        // Log any stream errors/warnings that have occurred.
+        self.stream.log_status();
 
-            // The stream has stopped unexpectedly (i.e the user has
-            // unplugged their headphones.)
-            //
-            // Typically you should start a new stream as soon as
-            // possible to resume processing (even if it's a dummy
-            // output device).
-            //
-            // In this example we just quit the application.
+        // The stream has stopped unexpectedly (i.e the user has
+        // unplugged their headphones.)
+        //
+        // Typically you should start a new stream as soon as
+        // possible to resume processing (even if it's a dummy
+        // output device).
+        //
+        // In this example we just quit the application.
+        if !self.stream.all_streams_ok() {
             panic!("Stream stopped unexpectedly!");
         }
     }

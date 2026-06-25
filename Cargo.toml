@@ -15,7 +15,7 @@ exclude.workspace = true
 all-features = true
 
 [workspace.package]
-edition = "2021"
+edition = "2024"
 license = "MIT OR Apache-2.0"
 authors = ["Billy Messenger <billydm@noreply.codeberg.org>"]
 keywords = ["game", "audio", "graph"]
@@ -24,14 +24,7 @@ exclude = ["assets/"]
 repository = "https://github.com/BillyDM/firewheel"
 
 [features]
-default = [
-    "std",
-    "cpal",
-    "symphonium",
-    "symphonium_resample",
-    "sampler_node",
-    "tracing",
-]
+default = ["std", "cpal", "symphonium", "sampler_node", "tracing"]
 std = [
     "firewheel-core/std",
     "firewheel-graph/std",
@@ -81,11 +74,8 @@ rtaudio = ["std", "firewheel-rtaudio"]
 # Enables using Symphonium for loading audio files.
 # Requires the standard library.
 symphonium = ["dep:firewheel-symphonium"]
-# Enables resampling audio files when loading them with Symphonium.
-symphonium_resample = ["symphonium", "firewheel-symphonium?/resample"]
-# Enables the "arbitrary sinc" resampler for changing the pitch/length
-# of samples at load time.
-symphonium_stretch = ["symphonium", "firewheel-symphonium?/stretch"]
+# Enables performance profiling for each individual node.
+node_profiling = ["firewheel-graph/node_profiling"]
 # Enables the `AudioNodePool` helper type for constructing a pool of
 # audio node chains that can dynamically be assigned work.
 pool = ["dep:firewheel-pool"]
@@ -104,9 +94,6 @@ spatial_basic_node = [
     "firewheel-nodes/spatial_basic",
     "firewheel-pool?/spatial_basic",
 ]
-# Enables the stream writer/reader nodes for sending/receiving audio
-# directly to/from the audio graph from another thread. (requires std)
-stream_nodes = ["firewheel-nodes/stream"]
 # Enables the triple buffer node for sending raw audio data from the
 # audio graph to another thread. Useful for cases where you only care
 # about the latest data in the buffer, such as for creating visualizers.
@@ -172,6 +159,10 @@ serde = [
 unsafe_flush_denormals_to_zero = [
     "firewheel-graph/unsafe_flush_denormals_to_zero",
 ]
+# TODO: Rework stream nodes
+# Enables the stream writer/reader nodes for sending/receiving audio
+# directly to/from the audio graph from another thread. (requires std)
+# stream_nodes = ["firewheel-nodes/stream"]
 
 [workspace]
 members = [
@@ -205,21 +196,26 @@ ringbuf = { version = "0.4", default-features = false, features = [
     "portable-atomic",
     "alloc",
 ] }
-triple_buffer = "8"
+triple_buffer = "9"
 thiserror = { version = "2", default-features = false }
 smallvec = "1"
 arrayvec = { version = "0.7", default-features = false }
 bitflags = "2"
 thunderdome = { version = "0.6", default-features = false }
-fast-interleave = "0.1"
 firewheel-macros = { path = "crates/firewheel-macros", version = "0.10.0" }
-bevy_platform = { version = "0.19.0-dev", git = "https://github.com/bevyengine/bevy", default-features = false, features = [
+bevy_platform = { version = "0.19.0", default-features = false, features = [
     "alloc",
 ] }
-bevy_ecs = { version = "0.19.0-dev", git = "https://github.com/bevyengine/bevy", default-features = false }
-bevy_reflect = { version = "0.19.0-dev", git = "https://github.com/bevyengine/bevy", default-features = false }
-fixed-resample = { version = "0.9.2", default-features = false }
+bevy_ecs = { version = "0.19.0", default-features = false }
+bevy_reflect = { version = "0.19.0", default-features = false }
+fixed-resample = { version = "0.11.2", default-features = false }
+symphonium = { version = "0.9.0", default-features = false }
 num-traits = { version = "0.2", default-features = false }
+# TODO: Update once this PR has been published:
+# https://github.com/HEnquist/audioadapter-rs/pull/37
+audioadapter = { version = "3.0.0", default-features = false }
+audioadapter-buffers = { version = "3.0.0", default-features = false }
+audioadapter-sample = { version = "3.0.0", default-features = false }
 serde = { version = "1", features = ["derive"] }
 egui = "0.33.3"
 eframe = { version = "0.33.3", default-features = false, features = [
@@ -244,6 +240,9 @@ thiserror.workspace = true
 # Optimize all dependencies in debug builds:
 [profile.dev.package."*"]
 opt-level = 2
+# The convolver node is very slow without full optimizations
+[profile.dev.package.firewheel-nodes]
+opt-level = 3
 
 [dev-dependencies]
 criterion = "0.7"

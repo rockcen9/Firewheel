@@ -1,18 +1,23 @@
 use bevy_platform::sync::{
-    atomic::{AtomicBool, Ordering},
     Arc,
+    atomic::{AtomicBool, Ordering},
 };
+use core::error::Error;
 use core::num::NonZeroU32;
 use core::time::Duration;
 use core::{any::Any, f64};
-use firewheel_core::log::{RealtimeLogger, RealtimeLoggerConfig, RealtimeLoggerMainThread};
-use firewheel_core::node::ProcStore;
+use firewheel_core::node::{NodeError, ProcStore};
 use firewheel_core::{
+    StreamInfo,
     channel_config::{ChannelConfig, ChannelCount},
+    diff::EventQueue,
     dsp::declick::DeclickValues,
     event::{NodeEvent, NodeEventType},
     node::{AudioNode, DynAudioNode, NodeID},
-    StreamInfo,
+};
+use firewheel_core::{
+    dsp::volume::Volume,
+    log::{RealtimeLogger, RealtimeLoggerConfig, RealtimeLoggerMainThread},
 };
 use ringbuf::traits::{Consumer, Producer, Split};
 use smallvec::SmallVec;
@@ -32,13 +37,22 @@ use bevy_platform::prelude::Box;
 #[cfg(not(feature = "std"))]
 use bevy_platform::prelude::Vec;
 
-use crate::error::{ActivateError, RemoveNodeError};
-use crate::processor::BufferOutOfSpaceMode;
+use crate::{
+    error::{ActivateError, RemoveNodeError},
+    processor::SharedFlags,
+};
 use crate::{
     error::{AddEdgeError, UpdateError},
     graph::{AudioGraph, Edge, EdgeID, NodeEntry, PortIdx},
     processor::{
         ContextToProcessorMsg, FirewheelProcessor, FirewheelProcessorInner, ProcessorToContextMsg,
+    },
+};
+use crate::{
+    error::{CompileGraphError, DeactivateError},
+    processor::{
+        BufferOutOfSpaceMode, FirewheelProcessorConfig, ProfilingData,
+        profiling::{ProfilerRx, ProfilerTx},
     },
 };
 
@@ -74,18 +88,15 @@ pub struct FirewheelConfig {
     pub num_graph_inputs: ChannelCount,
     /// The number of output channels in the audio graph.
     pub num_graph_outputs: ChannelCount,
-    /// If `true`, then all outputs will be hard clipped at 0db to help
-    /// protect the system's speakers.
+
+    /// Extra configuration flags.
     ///
-    /// Note that most operating systems already hard clip the output,
-    /// so this is usually not needed (TODO: Do research to see if this
-    /// assumption is true.)
-    ///
-    /// By default this is set to `false`.
-    pub hard_clip_outputs: bool,
+    /// By default, no flags are set.
+    pub flags: FirewheelFlags,
+
     /// An initial capacity to allocate for the nodes in the audio graph.
     ///
-    /// By default this is set to `64`.
+    /// By default this is set to `128`.
     pub initial_node_capacity: u32,
     /// An initial capacity to allocate for the edges in the audio graph.
     ///
@@ -123,8 +134,9 @@ pub struct FirewheelConfig {
     /// This can be set to `0` to save some memory if you do not plan on using
     /// scheduled events.
     ///
+    /// This has no effect if the `scheduled_events` feature is disabled.
+    ///
     /// By default this is set to `512`.
-    #[cfg(feature = "scheduled_events")]
     pub scheduled_event_capacity: usize,
     /// How to handle event buffers on the audio thread running out of space.
     ///
@@ -134,21 +146,23 @@ pub struct FirewheelConfig {
     /// The configuration of the realtime safe logger.
     pub logger_config: RealtimeLoggerConfig,
 
-    /// Force all buffers in the audio graph to be cleared when processing.
-    ///
-    /// This is only meant to be used when diagnosing a misbehaving audio node.
-    /// Enabling this significantly increases processing overhead.
-    ///
-    /// If enabling this fixes audio glitching issues, then notify the node
-    /// author of the misbehavior.
-    ///
-    /// By default this is set to `false`.
-    pub debug_force_clear_buffers: bool,
-
     /// The initial number of slots to allocate for the [`ProcStore`].
     ///
     /// By default this is set to `8`.
     pub proc_store_capacity: usize,
+
+    /// If `Some`, then inputs to the audio graph will be clamped to silence if the
+    /// max peak amplitude is less than the given volume. This can help improve the
+    /// performance of processing chains which use the graph inputs.
+    ///
+    /// If this is `None`, then no clamping will occur.
+    ///
+    /// Note, while this is functionally a noise gate, it is not a good noise gate,
+    /// and values above -70dB may cause audible clicking. If you need to increase
+    /// the threshold, it is recommended to instead use a dedicated noise gate node.
+    ///
+    /// By default this is set to `Some(Volume::Decibels(-70.0)`.
+    pub clamp_graph_inputs_below: Option<Volume>,
 }
 
 impl Default for FirewheelConfig {
@@ -156,7 +170,7 @@ impl Default for FirewheelConfig {
         Self {
             num_graph_inputs: ChannelCount::ZERO,
             num_graph_outputs: ChannelCount::STEREO,
-            hard_clip_outputs: false,
+            flags: FirewheelFlags::default(),
             initial_node_capacity: 128,
             initial_edge_capacity: 256,
             declick_seconds: DeclickValues::DEFAULT_FADE_SECONDS,
@@ -164,23 +178,113 @@ impl Default for FirewheelConfig {
             channel_capacity: 64,
             event_queue_capacity: 128,
             immediate_event_capacity: 512,
-            #[cfg(feature = "scheduled_events")]
             scheduled_event_capacity: 512,
             buffer_out_of_space_mode: BufferOutOfSpaceMode::AllocateOnAudioThread,
             logger_config: RealtimeLoggerConfig::default(),
-            debug_force_clear_buffers: false,
             proc_store_capacity: 8,
+            clamp_graph_inputs_below: Some(Volume::Decibels(-70.0)),
         }
     }
 }
 
+/// Configuration flags for a [`FirewheelContext`]
+///
+/// Unlike [`FirewheelConfig`], these flags can be changed after the context has
+/// been created.
+#[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "bevy_reflect", derive(bevy_reflect::Reflect))]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct FirewheelFlags {
+    /// Hard clip all samples in the final output buffer to the range `[-1.0, 1.0]`.
+    ///
+    /// This usually isn't necessary since the OS itself generally hard clips the
+    /// output, but it is here if you need it.
+    ///
+    /// By default this is set to `false`.
+    pub hard_clip_outputs: bool,
+
+    /// Detect when a sample in the final output buffer falls outside the range
+    /// `[-1.0, 1.0]`. If a sample falls outside this range, then
+    /// [`FirewheelContext::clipping_occurred`] will return `true`.
+    ///
+    /// This check takes place before hard clipping if the
+    /// [`FirewheelFlags::hard_clip_outputs`] is set to `true`.
+    ///
+    /// By default this is set to `false`.
+    pub detect_clipping_on_output: bool,
+
+    /// Validate that all samples in the final output buffer are a valid finite
+    /// number. If a non finite number is detected, then the sample will will be
+    /// set to `0.0` and an error is logged.
+    ///
+    /// By default this is set to `false`.
+    pub validate_output_is_finite: bool,
+
+    /// Force all of a node's output buffers to be cleared before processing.
+    /// This shouldn't be necessary, but it can be used to debug nodes that
+    /// are misusing the silence flag feature.
+    ///
+    /// By default this is set to `false`.
+    pub force_clear_buffers: bool,
+
+    /// Enables performance profiling for engine bookkeeping operations on the
+    /// audio thread such as message handling, event sorting, event searching,
+    /// and final output processing.
+    ///
+    /// By default this is set to `false`.
+    pub profile_engine_bookkeeping: bool,
+
+    /// Enable per-node performance profiling.
+    ///
+    /// This has no effect when the `node_profiling` feature is disabled.
+    ///
+    /// By default this is set to `false`.
+    pub profile_nodes: bool,
+}
+
+bitflags::bitflags! {
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+    pub struct FirewheelBitFlags: u32 {
+        const HARD_CLIP_OUTPUTS = 1 << 0;
+        const DETECT_CLIPPING_ON_OUTPUT = 1 << 1;
+        const VALIDATE_OUTPUT_IS_FINITE = 1 << 2;
+        const FORCE_CLEAR_BUFFERS = 1 << 3;
+        const PROFILE_ENGINE_BOOKKEEPING = 1 << 4;
+        const PROFILE_NODES = 1 << 5;
+    }
+}
+
+impl From<FirewheelFlags> for FirewheelBitFlags {
+    fn from(value: FirewheelFlags) -> Self {
+        let mut b = Self::empty();
+        b.set(Self::HARD_CLIP_OUTPUTS, value.hard_clip_outputs);
+        b.set(
+            Self::DETECT_CLIPPING_ON_OUTPUT,
+            value.detect_clipping_on_output,
+        );
+        b.set(
+            Self::VALIDATE_OUTPUT_IS_FINITE,
+            value.validate_output_is_finite,
+        );
+        b.set(Self::FORCE_CLEAR_BUFFERS, value.force_clear_buffers);
+        b.set(
+            Self::PROFILE_ENGINE_BOOKKEEPING,
+            value.profile_engine_bookkeeping,
+        );
+        b.set(Self::PROFILE_NODES, value.profile_nodes);
+        b
+    }
+}
+
 pub(crate) struct ProcessorChannel {
+    pub(crate) shared_flags: Arc<SharedFlags>,
     pub(crate) from_context_rx: ringbuf::HeapCons<ContextToProcessorMsg>,
     pub(crate) to_context_tx: ringbuf::HeapProd<ProcessorToContextMsg>,
-    #[cfg(feature = "scheduled_events")]
-    pub(crate) shared_clock_input: triple_buffer::Input<SharedClock>,
     pub(crate) logger: RealtimeLogger,
     pub(crate) store: ProcStore,
+    pub(crate) profiler_tx: ProfilerTx,
+    #[cfg(feature = "scheduled_events")]
+    pub(crate) shared_clock_input: triple_buffer::Input<SharedClock>,
 }
 
 /// A Firewheel context
@@ -190,9 +294,10 @@ pub struct FirewheelContext {
     to_processor_tx: ringbuf::HeapProd<ContextToProcessorMsg>,
     from_processor_rx: ringbuf::HeapCons<ProcessorToContextMsg>,
     processor_drop_flag: Option<Arc<AtomicBool>>,
+    profiler_rx: ProfilerRx,
     logger_rx: RealtimeLoggerMainThread,
 
-    processor_channel: Option<ProcessorChannel>,
+    pending_processor_channel: Option<ProcessorChannel>,
     processor_drop_rx: Option<ringbuf::HeapCons<FirewheelProcessorInner>>,
 
     #[cfg(feature = "scheduled_events")]
@@ -201,6 +306,7 @@ pub struct FirewheelContext {
     sample_rate: NonZeroU32,
     sample_rate_recip: f64,
     stream_info: Option<StreamInfo>,
+    shared_flags: Arc<SharedFlags>,
 
     #[cfg(feature = "musical_transport")]
     transport_state: Box<TransportState>,
@@ -238,6 +344,15 @@ impl FirewheelContext {
             triple_buffer::triple_buffer(&SharedClock::default());
 
         let (logger, logger_rx) = firewheel_core::log::realtime_logger(config.logger_config);
+        let (profiler_tx, profiler_rx) = crate::processor::profiling::profiler_channel(
+            #[cfg(feature = "node_profiling")]
+            {
+                config.initial_node_capacity as usize
+            },
+            #[cfg(feature = "node_profiling")]
+            config.buffer_out_of_space_mode,
+        );
+        let shared_flags = Arc::new(SharedFlags::default());
 
         let store = ProcStore::with_capacity(config.proc_store_capacity);
 
@@ -246,14 +361,17 @@ impl FirewheelContext {
             to_processor_tx,
             from_processor_rx,
             processor_drop_flag: None,
+            profiler_rx,
             logger_rx,
-            processor_channel: Some(ProcessorChannel {
+            pending_processor_channel: Some(ProcessorChannel {
+                shared_flags: Arc::clone(&shared_flags),
                 from_context_rx,
                 to_context_tx,
-                #[cfg(feature = "scheduled_events")]
-                shared_clock_input,
                 logger,
                 store,
+                profiler_tx,
+                #[cfg(feature = "scheduled_events")]
+                shared_clock_input,
             }),
             processor_drop_rx: None,
             #[cfg(feature = "scheduled_events")]
@@ -261,6 +379,7 @@ impl FirewheelContext {
             sample_rate: NonZeroU32::new(44100).unwrap(),
             sample_rate_recip: 44100.0f64.recip(),
             stream_info: None,
+            shared_flags,
             #[cfg(feature = "musical_transport")]
             transport_state: Box::new(TransportState::default()),
             #[cfg(feature = "musical_transport")]
@@ -274,11 +393,31 @@ impl FirewheelContext {
         }
     }
 
+    /// Try to modify the graph. If the given closure returns an error (or
+    /// if a cycle is detected), then any changes made to the graph inside
+    /// the closure will be reverted.
+    ///
+    /// Any custom error type can be used, though
+    /// [`ModifyGraphError`](crate::error::ModifyGraphError) is provided
+    /// for convenience.
+    pub fn try_modify_graph<E: Error>(
+        &mut self,
+        f: impl FnOnce(&mut Self) -> Result<(), E>,
+    ) -> Result<(), E> {
+        self.graph.begin_modify_guard();
+
+        let res = (f)(self);
+
+        self.graph.end_modify_guard(res.is_err());
+
+        res
+    }
+
     /// Get an immutable reference to the processor store.
     ///
     /// If an audio stream is currently running, this will return `None`.
     pub fn proc_store(&self) -> Option<&ProcStore> {
-        if let Some(proc_channel) = &self.processor_channel {
+        if let Some(proc_channel) = &self.pending_processor_channel {
             Some(&proc_channel.store)
         } else if let Some(processor) = self.processor_drop_rx.as_ref() {
             if let Some(processor) = processor.last() {
@@ -299,7 +438,7 @@ impl FirewheelContext {
     ///
     /// If an audio stream is currently running, this will return `None`.
     pub fn proc_store_mut(&mut self) -> Option<&mut ProcStore> {
-        if let Some(proc_channel) = &mut self.processor_channel {
+        if let Some(proc_channel) = &mut self.pending_processor_channel {
             Some(&mut proc_channel.store)
         } else if let Some(processor) = self.processor_drop_rx.as_mut() {
             if let Some(processor) = processor.last_mut() {
@@ -347,9 +486,9 @@ impl FirewheelContext {
             return Err(ActivateError::AlreadyActive);
         }
 
-        let maybe_processor = self.processor_channel.take();
+        let maybe_proc_channel = self.pending_processor_channel.take();
 
-        let prev_sample_rate = if maybe_processor.is_some() {
+        let prev_sample_rate = if maybe_proc_channel.is_some() {
             sample_rate
         } else {
             self.sample_rate
@@ -376,17 +515,22 @@ impl FirewheelContext {
 
         let (drop_tx, drop_rx) = ringbuf::HeapRb::<FirewheelProcessorInner>::new(1).split();
 
-        let processor = if let Some(proc_channel) = maybe_processor {
+        let processor = if let Some(proc_channel) = maybe_proc_channel {
             FirewheelProcessorInner::new(
+                FirewheelProcessorConfig {
+                    flags: self.config.flags.into(),
+                    immediate_event_buffer_capacity: self.config.immediate_event_capacity,
+                    buffer_out_of_space_mode: self.config.buffer_out_of_space_mode,
+                    clamp_graph_inputs_below_amp: self
+                        .config
+                        .clamp_graph_inputs_below
+                        .map(|v| v.amp()),
+                    node_event_buffer_capacity: self.config.event_queue_capacity,
+                    #[cfg(feature = "scheduled_events")]
+                    scheduled_event_buffer_capacity: self.config.scheduled_event_capacity,
+                },
                 proc_channel,
-                self.config.immediate_event_capacity,
-                #[cfg(feature = "scheduled_events")]
-                self.config.scheduled_event_capacity,
-                self.config.event_queue_capacity,
                 &stream_info,
-                self.config.hard_clip_outputs,
-                self.config.buffer_out_of_space_mode,
-                self.config.debug_force_clear_buffers,
             )
         } else {
             let mut processor = self.processor_drop_rx.as_mut().unwrap().try_pop().unwrap();
@@ -433,20 +577,17 @@ impl FirewheelContext {
     /// If the context is active, request the context to be deactivated and wait
     /// for the context to be deactivated before returning.
     ///
-    /// If the `timoeout` duration has been reached and the context is still not
+    /// If the `timeout` duration has been reached and the context is still not
     /// deactivated, then an error is returned.
     #[cfg(not(target_family = "wasm"))]
-    pub fn deactivate_blocking(
-        &mut self,
-        timeout: Duration,
-    ) -> Result<(), crate::error::DeactivateError> {
+    pub fn deactivate_blocking(&mut self, timeout: Duration) -> Result<(), DeactivateError> {
         self.request_deactivate();
 
         let now = bevy_platform::time::Instant::now();
 
         while self.is_active() {
             if now.elapsed() > timeout {
-                return Err(crate::error::DeactivateError::TimedOut);
+                return Err(DeactivateError::TimedOut);
             }
 
             bevy_platform::thread::sleep(core::time::Duration::from_millis(1));
@@ -475,7 +616,7 @@ impl FirewheelContext {
     /// Note, due to the nature of audio processing, this clock is is *NOT* synced with
     /// the system's time (`Instant::now`). (Instead it is based on the amount of data
     /// that has been processed.) For applications where the timing of audio events is
-    /// critical (i.e. a rythm game), sync the game to this audio clock instead of the
+    /// critical (i.e. a rhythm game), sync the game to this audio clock instead of the
     /// OS's clock (`Instant::now()`).
     ///
     /// Note, calling this method is not super cheap, so avoid calling it many
@@ -499,7 +640,7 @@ impl FirewheelContext {
             musical: clock.current_playhead,
             #[cfg(feature = "musical_transport")]
             transport_is_playing: clock.transport_is_playing,
-            update_instant: self.is_active().then(|| clock.update_instant.clone()),
+            update_instant: self.is_active().then_some(clock.update_instant),
         }
     }
 
@@ -516,7 +657,7 @@ impl FirewheelContext {
     /// Note, due to the nature of audio processing, this clock is is *NOT* synced with
     /// the system's time (`Instant::now`). (Instead it is based on the amount of data
     /// that has been processed.) For applications where the timing of audio events is
-    /// critical (i.e. a rythm game), sync the game to this audio clock instead of the
+    /// critical (i.e. a rhythm game), sync the game to this audio clock instead of the
     /// OS's clock (`Instant::now()`).
     ///
     /// Note, calling this method is not super cheap, so avoid calling it many
@@ -547,7 +688,7 @@ impl FirewheelContext {
             };
         }
 
-        let update_instant = clock.update_instant.clone();
+        let update_instant = clock.update_instant;
         let delay = update_instant.elapsed();
 
         // Account for the delay between when the clock was last updated and now.
@@ -557,12 +698,10 @@ impl FirewheelContext {
 
         #[cfg(feature = "musical_transport")]
         let musical = clock.current_playhead.map(|musical_time| {
-            if clock.transport_is_playing && self.transport_state.transport.is_some() {
-                self.transport_state
-                    .transport
-                    .as_ref()
-                    .unwrap()
-                    .delta_seconds_from(musical_time, delta_seconds, clock.speed_multiplier)
+            if clock.transport_is_playing
+                && let Some(transport) = &self.transport_state.transport
+            {
+                transport.delta_seconds_from(musical_time, delta_seconds, clock.speed_multiplier)
             } else {
                 musical_time
             }
@@ -596,7 +735,7 @@ impl FirewheelContext {
         let mut clock_borrowed = self.shared_clock_output.borrow_mut();
         let clock = clock_borrowed.read();
 
-        self.is_active().then(|| clock.update_instant.clone())
+        self.is_active().then_some(clock.update_instant)
     }
 
     /// Sync the state of the musical transport.
@@ -633,32 +772,45 @@ impl FirewheelContext {
         &self.transport_state
     }
 
-    /// Whether or not outputs are being hard clipped at 0dB.
-    pub fn hard_clip_outputs(&self) -> bool {
-        self.config.hard_clip_outputs
+    /// The current configuration flags being used by this context.
+    pub fn flags(&self) -> &FirewheelFlags {
+        &self.config.flags
     }
 
-    /// Set whether or not outputs should be hard clipped at 0dB to
-    /// help protect the system's speakers.
+    /// Set the configuration flags.
     ///
-    /// Note that most operating systems already hard clip the output,
-    /// so this is usually not needed (TODO: Do research to see if this
-    /// assumption is true.)
+    /// This can be set while the context is active or inactive.
     ///
     /// If the message channel is full, then this will return an error.
-    pub fn set_hard_clip_outputs(&mut self, hard_clip_outputs: bool) -> Result<(), UpdateError> {
-        if self.config.hard_clip_outputs == hard_clip_outputs {
+    pub fn set_flags(&mut self, flags: FirewheelFlags) -> Result<(), UpdateError> {
+        if self.config.flags == flags {
             return Ok(());
         }
-        self.config.hard_clip_outputs = hard_clip_outputs;
+        self.config.flags = flags;
 
-        self.send_message_to_processor(ContextToProcessorMsg::HardClipOutputs(hard_clip_outputs))
+        self.send_message_to_processor(ContextToProcessorMsg::SetFlags(flags.into()))
             .map_err(|(_, e)| e)
+    }
+
+    /// Returns `true` if both the `FirewheelFlags::VALIDATE_OUTPUT_DOES_NOT_CLIP`
+    /// flag is set and a sample in the final output buffer fell outside the range
+    /// `[-1.0, 1.0]`.
+    ///
+    /// Calling this method resets the internal flag.
+    pub fn clipping_occurred(&self) -> bool {
+        self.shared_flags
+            .clipping_occurred
+            .swap(false, Ordering::Relaxed)
+    }
+
+    /// Retrieve the latest performance profiling data.
+    pub fn profiling_data(&mut self) -> &ProfilingData {
+        self.profiler_rx.fetch_info()
     }
 
     /// Update the firewheel context.
     ///
-    /// This must be called reguarly (i.e. once every frame).
+    /// This must be called regularly (i.e. once every frame).
     pub fn update(&mut self) -> Result<(), UpdateError> {
         self.logger_rx.flush(
             |msg| {
@@ -670,7 +822,6 @@ impl FirewheelContext {
 
                 let _ = msg;
             },
-            #[cfg(debug_assertions)]
             |msg| {
                 #[cfg(feature = "tracing")]
                 tracing::debug!("{}", msg);
@@ -686,21 +837,21 @@ impl FirewheelContext {
 
         for msg in self.from_processor_rx.pop_iter() {
             match msg {
-                ProcessorToContextMsg::ReturnEventGroup(mut event_group) => {
+                ProcessorToContextMsg::DropEventGroup(mut event_group) => {
                     event_group.clear();
                     self.event_group_pool.push(event_group);
                 }
-                ProcessorToContextMsg::ReturnSchedule(schedule_data) => {
-                    let _ = schedule_data;
+                ProcessorToContextMsg::DropSchedule(schedule_data) => {
+                    self.graph.drop_old_schedule_data(schedule_data);
                 }
                 #[cfg(feature = "musical_transport")]
-                ProcessorToContextMsg::ReturnTransportState(transport_state) => {
+                ProcessorToContextMsg::DropTransportState(transport_state) => {
                     if self.transport_state_alloc_reuse.is_none() {
                         self.transport_state_alloc_reuse = Some(transport_state);
                     }
                 }
                 #[cfg(feature = "scheduled_events")]
-                ProcessorToContextMsg::ReturnClearScheduledEvents(msgs) => {
+                ProcessorToContextMsg::DropClearScheduledEvents(msgs) => {
                     let _ = msgs;
                 }
             }
@@ -787,13 +938,44 @@ impl FirewheelContext {
         &mut self,
         node: T,
         config: Option<T::Configuration>,
-    ) -> NodeID {
+    ) -> Result<NodeID, NodeError> {
         self.graph.add_node(node, config)
     }
 
     /// Add a node to the audio graph which implements the type-erased [`DynAudioNode`] trait.
-    pub fn add_dyn_node<T: DynAudioNode + 'static>(&mut self, node: T) -> NodeID {
+    pub fn add_dyn_node<T: DynAudioNode + 'static>(
+        &mut self,
+        node: T,
+    ) -> Result<NodeID, NodeError> {
         self.graph.add_dyn_node(node)
+    }
+
+    /// Add a node to the audio graph with the given bypass state.
+    pub fn add_node_bypassed<T: AudioNode + 'static>(
+        &mut self,
+        node: T,
+        config: Option<T::Configuration>,
+        bypassed: bool,
+    ) -> Result<NodeID, NodeError> {
+        let node_id = self.add_node(node, config)?;
+        if bypassed {
+            self.queue_event_for(node_id, NodeEventType::SetBypassed(true));
+        }
+        Ok(node_id)
+    }
+
+    /// Add a node with the given bypass state to the audio graph which implements
+    /// the type-erased [`DynAudioNode`] trait.
+    pub fn add_dyn_node_bypassed<T: DynAudioNode + 'static>(
+        &mut self,
+        node: T,
+        bypassed: bool,
+    ) -> Result<NodeID, NodeError> {
+        let node_id = self.graph.add_dyn_node(node)?;
+        if bypassed {
+            self.queue_event_for(node_id, NodeEventType::SetBypassed(true));
+        }
+        Ok(node_id)
     }
 
     /// Remove the given node from the audio graph.
@@ -806,33 +988,53 @@ impl FirewheelContext {
     ///
     /// This will return an error if the ID is of the graph input or graph
     /// output node.
-    pub fn remove_node(
-        &mut self,
-        node_id: NodeID,
-    ) -> Result<SmallVec<[EdgeID; 4]>, RemoveNodeError> {
-        self.graph.remove_node(node_id)
+    pub fn remove_node(&mut self, node_id: NodeID) -> Result<SmallVec<[Edge; 4]>, RemoveNodeError> {
+        self.graph.remove_node(node_id, false)
+    }
+
+    /// Returns `true` if the node exists in the graph.
+    pub fn contains_node(&self, id: NodeID) -> bool {
+        self.graph.contains_node(id)
     }
 
     /// Get information about a node in the graph.
+    ///
+    /// If the node does not exist in the graph, then `None` will be returned.
     pub fn node_info(&self, id: NodeID) -> Option<&NodeEntry> {
         self.graph.node_info(id)
     }
 
+    /// Get the [`ChannelConfig`] of a node in the graph.
+    ///
+    /// If the node does not exist in the graph, then `None` will be returned.
+    pub fn node_channel_config(&self, id: NodeID) -> Option<ChannelConfig> {
+        self.graph.node_info(id).map(|n| n.info.channel_config)
+    }
+
     /// Get an immutable reference to the custom state of a node.
+    ///
+    /// If the node does not exist in the graph, then `None` will be returned.
     pub fn node_state<T: 'static>(&self, id: NodeID) -> Option<&T> {
         self.graph.node_state(id)
     }
 
     /// Get a type-erased, immutable reference to the custom state of a node.
+    ///
+    /// If the node does not exist in the graph, then `None` will be returned.
     pub fn node_state_dyn(&self, id: NodeID) -> Option<&dyn Any> {
         self.graph.node_state_dyn(id)
     }
 
     /// Get a mutable reference to the custom state of a node.
+    ///
+    /// If the node does not exist in the graph, then `None` will be returned.
     pub fn node_state_mut<T: 'static>(&mut self, id: NodeID) -> Option<&mut T> {
         self.graph.node_state_mut(id)
     }
 
+    /// Get a type-erased, mutable reference to the custom state of a node.
+    ///
+    /// If the node does not exist in the graph, then `None` will be returned.
     pub fn node_state_dyn_mut(&mut self, id: NodeID) -> Option<&mut dyn Any> {
         self.graph.node_state_dyn_mut(id)
     }
@@ -853,8 +1055,8 @@ impl FirewheelContext {
     pub fn set_graph_channel_config(
         &mut self,
         channel_config: ChannelConfig,
-    ) -> SmallVec<[EdgeID; 4]> {
-        self.graph.set_graph_channel_config(channel_config)
+    ) -> SmallVec<[Edge; 4]> {
+        self.graph.set_graph_channel_config(channel_config, false)
     }
 
     /// Add connections (edges) between two nodes to the graph.
@@ -882,7 +1084,116 @@ impl FirewheelContext {
         check_for_cycles: bool,
     ) -> Result<SmallVec<[EdgeID; 4]>, AddEdgeError> {
         self.graph
-            .connect(src_node, dst_node, ports_src_dst, check_for_cycles)
+            .connect(src_node, dst_node, ports_src_dst, check_for_cycles, false)
+    }
+
+    /// Connect two nodes in the graph, connecting output port 0 to input port
+    /// 0, output port 1 to input port 1, etc.
+    ///
+    /// If the number of output ports on `src_node` does not equal the number
+    /// of input ports on `dst_node`, then only the first valid ports will be
+    /// connected.
+    ///
+    /// If successful, then this returns a list of edge IDs in order.
+    ///
+    /// If this returns an error, then the audio graph has not been
+    /// modified.
+    pub fn auto_connect(
+        &mut self,
+        src_node: NodeID,
+        dst_node: NodeID,
+        check_for_cycles: bool,
+    ) -> Result<SmallVec<[EdgeID; 4]>, AddEdgeError> {
+        let num_src_out_ports = self
+            .node_info(src_node)
+            .ok_or(AddEdgeError::SrcNodeNotFound(src_node))?
+            .info
+            .channel_config
+            .num_outputs
+            .get();
+        let num_dst_in_ports = self
+            .node_info(dst_node)
+            .ok_or(AddEdgeError::DstNodeNotFound(dst_node))?
+            .info
+            .channel_config
+            .num_inputs
+            .get();
+        let num_connect_ports = num_src_out_ports.min(num_dst_in_ports);
+
+        let ports_src_dst: SmallVec<[(u32, u32); 4]> =
+            (0..num_connect_ports).map(|i| (i, i)).collect();
+
+        self.graph
+            .connect(src_node, dst_node, &ports_src_dst, check_for_cycles, false)
+    }
+
+    /// Connect the first two output ports of a node to the first two input
+    /// ports of a second node.
+    ///
+    /// * `src_node` - The ID of the source node.
+    /// * `dst_node` - The ID of the destination node.
+    /// * `check_for_cycles` - If `true`, then this will run a check to
+    ///   see if adding these edges will create a cycle in the graph, and
+    ///   return an error if it does. Note, checking for cycles can be quite
+    ///   expensive, so avoid enabling this when calling this method many times
+    ///   in a row.
+    ///
+    /// ## Behavior
+    ///
+    /// * If `num_out_ports_on_src_node >= 2 && num_in_ports_on_dst_node >= 2`,
+    ///   then src port 0 will be connected to dst port 0, and src port 1 will be
+    ///   connected to dst port 1.
+    /// * If `num_out_ports_on_src_node == 1 && num_in_ports_on_dst_node >= 2`,
+    ///   then src port 0 will be connected to both dst port 0 and dst port 1.
+    /// * In all other cases, an error will be returned. (Note that converting
+    ///   a stereo signal into a mono signal should be done with the
+    ///   `StereoToMonoNode`.)
+    ///
+    /// If successful, then this returns a list of edge IDs in order.
+    ///
+    /// If this returns an error, then the audio graph has not been
+    /// modified.
+    pub fn connect_stereo(
+        &mut self,
+        src_node: NodeID,
+        dst_node: NodeID,
+        check_for_cycles: bool,
+    ) -> Result<SmallVec<[EdgeID; 4]>, AddEdgeError> {
+        let num_src_out_ports = self
+            .node_info(src_node)
+            .ok_or(AddEdgeError::SrcNodeNotFound(src_node))?
+            .info
+            .channel_config
+            .num_outputs;
+        let num_dst_in_ports = self
+            .node_info(dst_node)
+            .ok_or(AddEdgeError::DstNodeNotFound(dst_node))?
+            .info
+            .channel_config
+            .num_inputs;
+
+        let ports_src_dst = if num_src_out_ports.get() >= 2 && num_dst_in_ports.get() >= 2 {
+            &[(0, 0), (1, 1)]
+        } else if num_src_out_ports.get() == 1 && num_dst_in_ports.get() >= 2 {
+            &[(0, 0), (0, 1)]
+        } else {
+            return Err(if num_dst_in_ports.get() < 2 {
+                AddEdgeError::InPortOutOfRange {
+                    node: dst_node,
+                    port_idx: 1,
+                    num_in_ports: num_dst_in_ports,
+                }
+            } else {
+                AddEdgeError::InPortOutOfRange {
+                    node: src_node,
+                    port_idx: 0,
+                    num_in_ports: num_src_out_ports,
+                }
+            });
+        };
+
+        self.graph
+            .connect(src_node, dst_node, ports_src_dst, check_for_cycles, false)
     }
 
     /// Remove connections (edges) between two nodes from the graph.
@@ -893,14 +1204,13 @@ impl FirewheelContext {
     ///   where the first value in a tuple is the output port on `src_node`,
     ///   and the second value in that tuple is the input port on `dst_node`.
     ///
-    /// If none of the edges existed in the graph, then `false` will be
-    /// returned.
+    /// Returns the list of edges that were successfully removed.
     pub fn disconnect(
         &mut self,
         src_node: NodeID,
         dst_node: NodeID,
         ports_src_dst: &[(PortIdx, PortIdx)],
-    ) -> bool {
+    ) -> SmallVec<[Edge; 4]> {
         self.graph.disconnect(src_node, dst_node, ports_src_dst)
     }
 
@@ -908,19 +1218,21 @@ impl FirewheelContext {
     ///
     /// * `src_node` - The ID of the source node.
     /// * `dst_node` - The ID of the destination node.
+    ///
+    /// Returns the list of edges that were successfully removed.
     pub fn disconnect_all_between(
         &mut self,
         src_node: NodeID,
         dst_node: NodeID,
-    ) -> SmallVec<[EdgeID; 4]> {
+    ) -> SmallVec<[Edge; 4]> {
         self.graph.disconnect_all_between(src_node, dst_node)
     }
 
     /// Remove a connection (edge) via the edge's unique ID.
     ///
-    /// If the edge did not exist in this graph, then `false` will be returned.
-    pub fn disconnect_by_edge_id(&mut self, edge_id: EdgeID) -> bool {
-        self.graph.disconnect_by_edge_id(edge_id)
+    /// If the edge did not exist in this graph, then `None` will be returned.
+    pub fn disconnect_by_edge_id(&mut self, edge_id: EdgeID) -> Option<Edge> {
+        self.graph.disconnect_by_edge_id(edge_id, false)
     }
 
     /// Get information about the given [Edge]
@@ -928,11 +1240,16 @@ impl FirewheelContext {
         self.graph.edge(edge_id)
     }
 
-    /// Runs a check to see if a cycle exists in the audio graph.
+    /// Runs a check to see if a cycle exists in the audio graph. If a cycle
+    /// exists, an error is returned.
     ///
     /// Note, this method is expensive.
-    pub fn cycle_detected(&mut self) -> bool {
-        self.graph.cycle_detected()
+    pub fn cycle_detected(&mut self) -> Result<(), CompileGraphError> {
+        if self.graph.cycle_detected() {
+            Err(CompileGraphError::CycleDetected)
+        } else {
+            Ok(())
+        }
     }
 
     /// Queue an event to be sent to an audio node's processor.
@@ -940,7 +1257,9 @@ impl FirewheelContext {
     /// Note, this event will not be sent until the event queue is flushed
     /// in [`FirewheelContext::update`].
     pub fn queue_event(&mut self, event: NodeEvent) {
-        self.event_group.push(event);
+        if self.contains_node(event.node_id) {
+            self.event_group.push(event);
+        }
     }
 
     /// Queue an event to be sent to an audio node's processor.
@@ -953,6 +1272,16 @@ impl FirewheelContext {
             #[cfg(feature = "scheduled_events")]
             time: None,
             event,
+        });
+    }
+
+    /// Queue a [`NodeEventType::SetBypassed`] event for the given node.
+    pub fn queue_bypassed_for(&mut self, node_id: NodeID, bypassed: bool) {
+        self.queue_event(NodeEvent {
+            node_id,
+            #[cfg(feature = "scheduled_events")]
+            time: None,
+            event: NodeEventType::SetBypassed(bypassed),
         });
     }
 
@@ -975,6 +1304,35 @@ impl FirewheelContext {
             time,
             event,
         });
+    }
+
+    /// Construct a [`ContextQueue`] for diffing.
+    ///
+    /// Returns `None` if the node does not exist in the graph.
+    pub fn event_queue(&mut self, id: NodeID) -> ContextQueue<'_> {
+        ContextQueue {
+            context: self,
+            id,
+            #[cfg(feature = "scheduled_events")]
+            time: None,
+        }
+    }
+
+    /// Construct a [`ContextQueue`] for diffing, along with the event instant that
+    /// any pushed events will be scheduled for.
+    ///
+    /// Returns `None` if the node does not exist in the graph.
+    #[cfg(feature = "scheduled_events")]
+    pub fn event_queue_scheduled(
+        &mut self,
+        id: NodeID,
+        time: Option<EventInstant>,
+    ) -> ContextQueue<'_> {
+        ContextQueue {
+            context: self,
+            id,
+            time,
+        }
     }
 
     /// Cancel scheduled events for all nodes.
@@ -1033,32 +1391,13 @@ impl Drop for FirewheelContext {
         #[cfg(target_family = "wasm")]
         self.request_deactivate();
 
+        // Make sure all node processors are dropped before node states in
+        // order to be compatible with CLAP plugin hosting.
+        if let Some(p) = &mut self.processor_drop_rx {
+            p.clear();
+        }
+        self.from_processor_rx.clear();
         firewheel_core::collector::GlobalRtGc::collect();
-    }
-}
-
-impl FirewheelContext {
-    /// Construct a [`ContextQueue`] for diffing.
-    pub fn event_queue(&mut self, id: NodeID) -> ContextQueue<'_> {
-        ContextQueue {
-            context: self,
-            id,
-            #[cfg(feature = "scheduled_events")]
-            time: None,
-        }
-    }
-
-    #[cfg(feature = "scheduled_events")]
-    pub fn event_queue_scheduled(
-        &mut self,
-        id: NodeID,
-        time: Option<EventInstant>,
-    ) -> ContextQueue<'_> {
-        ContextQueue {
-            context: self,
-            id,
-            time,
-        }
     }
 }
 
@@ -1089,14 +1428,21 @@ pub struct ContextQueue<'a> {
     time: Option<EventInstant>,
 }
 
+impl ContextQueue<'_> {
+    /// Send an event to set the bypass state of the node.
+    pub fn push_bypassed(&mut self, bypassed: bool) {
+        self.push(NodeEventType::SetBypassed(bypassed));
+    }
+}
+
 #[cfg(feature = "scheduled_events")]
-impl<'a> ContextQueue<'a> {
+impl ContextQueue<'_> {
     pub fn time(&self) -> Option<EventInstant> {
         self.time
     }
 }
 
-impl firewheel_core::diff::EventQueue for ContextQueue<'_> {
+impl EventQueue for ContextQueue<'_> {
     fn push(&mut self, data: NodeEventType) {
         self.context.queue_event(NodeEvent {
             event: data,

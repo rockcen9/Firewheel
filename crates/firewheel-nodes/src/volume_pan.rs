@@ -1,10 +1,12 @@
+pub use super::volume::VolumeNodeConfig;
+use firewheel_core::node::NodeError;
 use firewheel_core::{
     channel_config::{ChannelConfig, ChannelCount},
     diff::{Diff, Patch},
     dsp::{
         fade::FadeCurve,
         filter::smoothing_filter::DEFAULT_SMOOTH_SECONDS,
-        volume::{Volume, DEFAULT_AMP_EPSILON},
+        volume::{DEFAULT_MIN_AMP, Volume},
     },
     event::ProcEvents,
     mask::MaskType,
@@ -14,8 +16,6 @@ use firewheel_core::{
     },
     param::smoother::{SmoothedParam, SmootherConfig},
 };
-
-pub use super::volume::VolumeNodeConfig;
 
 /// A node that applies volume and panning to a stereo signal
 #[derive(Diff, Patch, Debug, Clone, Copy, PartialEq)]
@@ -35,9 +35,11 @@ pub struct VolumePanNode {
 
     /// The time in seconds of the internal smoothing filter.
     ///
-    /// By default this is set to `0.015` (15ms).
+    /// By default this is set to `0.023` (23ms). This value is chosen to be
+    /// roughly equal to a typical block size of 1024 samples (23 ms) to
+    /// eliminate stair-stepping for most games.
     pub smooth_seconds: f32,
-    /// If the resutling gain (in raw amplitude, not decibels) is less
+    /// If the resulting gain (in raw amplitude, not decibels) is less
     /// than or equal to this value, then the gain will be clamped to
     /// `0.0` (silence).
     ///
@@ -57,7 +59,7 @@ impl VolumePanNode {
             pan,
             pan_law: FadeCurve::EqualPower3dB,
             smooth_seconds: DEFAULT_SMOOTH_SECONDS,
-            min_gain: DEFAULT_AMP_EPSILON,
+            min_gain: DEFAULT_MIN_AMP,
         }
     }
 
@@ -73,7 +75,7 @@ impl VolumePanNode {
             pan,
             pan_law: FadeCurve::EqualPower3dB,
             smooth_seconds: DEFAULT_SMOOTH_SECONDS,
-            min_gain: DEFAULT_AMP_EPSILON,
+            min_gain: DEFAULT_MIN_AMP,
         }
     }
 
@@ -86,7 +88,7 @@ impl VolumePanNode {
             pan: 0.0,
             pan_law: FadeCurve::EqualPower3dB,
             smooth_seconds: DEFAULT_SMOOTH_SECONDS,
-            min_gain: DEFAULT_AMP_EPSILON,
+            min_gain: DEFAULT_MIN_AMP,
         }
     }
 
@@ -113,8 +115,8 @@ impl VolumePanNode {
         self.volume = Volume::Decibels(decibels);
     }
 
-    pub fn compute_gains(&self, amp_epsilon: f32) -> (f32, f32) {
-        let global_gain = self.volume.amp_clamped(amp_epsilon);
+    pub fn compute_gains(&self, min_amp: f32) -> (f32, f32) {
+        let global_gain = self.volume.amp_clamped(min_amp);
 
         let (mut gain_l, mut gain_r) = self.pan_law.compute_gains_neg1_to_1(self.pan);
 
@@ -139,7 +141,7 @@ impl Default for VolumePanNode {
             pan: 0.0,
             pan_law: FadeCurve::default(),
             smooth_seconds: DEFAULT_SMOOTH_SECONDS,
-            min_gain: DEFAULT_AMP_EPSILON,
+            min_gain: DEFAULT_MIN_AMP,
         }
     }
 }
@@ -147,25 +149,27 @@ impl Default for VolumePanNode {
 impl AudioNode for VolumePanNode {
     type Configuration = VolumeNodeConfig;
 
-    fn info(&self, _config: &Self::Configuration) -> AudioNodeInfo {
-        AudioNodeInfo::new()
+    fn info(&self, _config: &Self::Configuration) -> Result<AudioNodeInfo, NodeError> {
+        Ok(AudioNodeInfo::new()
             .debug_name("volume_pan")
             .channel_config(ChannelConfig {
                 num_inputs: ChannelCount::STEREO,
                 num_outputs: ChannelCount::STEREO,
-            })
+            }))
+        // TODO: Once the scheduler gets in-place processing support, use
+        // in-place processing for this node.
     }
 
     fn construct_processor(
         &self,
         _config: &Self::Configuration,
         cx: ConstructProcessorContext,
-    ) -> impl AudioNodeProcessor {
+    ) -> Result<impl AudioNodeProcessor, NodeError> {
         let min_gain = self.min_gain.max(0.0);
 
         let (gain_l, gain_r) = self.compute_gains(self.min_gain);
 
-        Processor {
+        Ok(Processor {
             gain_l: SmoothedParam::new(
                 gain_l,
                 SmootherConfig {
@@ -184,7 +188,7 @@ impl AudioNode for VolumePanNode {
             ),
             params: *self,
             min_gain,
-        }
+        })
     }
 }
 
@@ -198,13 +202,7 @@ struct Processor {
 }
 
 impl AudioNodeProcessor for Processor {
-    fn process(
-        &mut self,
-        info: &ProcInfo,
-        buffers: ProcBuffers,
-        events: &mut ProcEvents,
-        _extra: &mut ProcExtra,
-    ) -> ProcessStatus {
+    fn events(&mut self, info: &ProcInfo, events: &mut ProcEvents, _extra: &mut ProcExtra) {
         let mut updated = false;
         for mut patch in events.drain_patches::<VolumePanNode>() {
             match &mut patch {
@@ -236,7 +234,19 @@ impl AudioNodeProcessor for Processor {
                 self.gain_r.reset_to_target();
             }
         }
+    }
 
+    fn bypassed(&mut self, _bypassed: bool) {
+        self.gain_l.reset_to_target();
+        self.gain_r.reset_to_target();
+    }
+
+    fn process(
+        &mut self,
+        info: &ProcInfo,
+        buffers: ProcBuffers,
+        _extra: &mut ProcExtra,
+    ) -> ProcessStatus {
         if info.in_silence_mask.all_channels_silent(2) {
             self.gain_l.reset_to_target();
             self.gain_r.reset_to_target();

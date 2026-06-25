@@ -1,9 +1,8 @@
 use firewheel::{
-    channel_config::{ChannelCount, NonZeroChannelCount},
+    channel_config::NonZeroChannelCount,
     collector::ArcGc,
-    cpal::CpalStream,
+    cpal::{CpalConfig, CpalStream},
     error::AddEdgeError,
-    event::NodeEventType,
     node::NodeID,
     nodes::{
         beep_test::BeepTestNode,
@@ -20,14 +19,14 @@ use firewheel::{
         volume_pan::VolumePanNode,
         StereoToMonoNode,
     },
-    sample_resource::SampleResource,
-    ContextQueue, FirewheelContext,
+    sample_resource::{SampleResource, SampleResourceF32},
+    ContextQueue, FirewheelContext, SymphoniumAudioF32,
 };
-use symphonium::SymphoniumLoader;
+use symphonium::cache::SymphoniumCache;
 
-use crate::ui::GuiAudioNode;
+use crate::ui::{GuiAudioNode, GuiAudioNodeType};
 
-pub const SAMPLE_PATHS: [&'static str; 4] = [
+pub const SAMPLE_PATHS: [&str; 4] = [
     "assets/test_files/swosh-sword-swing.flac",
     "assets/test_files/bird-sound.wav",
     "assets/test_files/beep_up.wav",
@@ -46,7 +45,7 @@ pub enum NodeType {
     FastLowpass,
     FastHighpass,
     FastBandpass,
-    SVF,
+    Svf,
     MixMono,
     MixStereo,
     Sampler,
@@ -56,13 +55,16 @@ pub enum NodeType {
 }
 
 pub struct AudioSystem {
-    cx: FirewheelContext,
+    pub cx: FirewheelContext,
     pub stream: CpalStream,
-    pub(crate) samples: Vec<ArcGc<dyn SampleResource>>,
-    pub(crate) ir_samples: Vec<(&'static str, Vec<Vec<f32>>)>,
+    pub(crate) samples: Vec<ArcGc<dyn SampleResource + Send + Sync + 'static>>,
+    pub(crate) ir_samples: Vec<(
+        &'static str,
+        ArcGc<dyn SampleResourceF32 + Send + Sync + 'static>,
+    )>,
 }
 
-const IR_SAMPLE_PATHS: [&'static str; 2] = [
+const IR_SAMPLE_PATHS: [&str; 2] = [
     "assets/test_files/ir_outside.wav",
     "assets/test_files/ir_hall.wav",
 ];
@@ -70,58 +72,66 @@ const IR_SAMPLE_PATHS: [&'static str; 2] = [
 impl AudioSystem {
     pub fn new() -> Self {
         let mut cx = FirewheelContext::new(Default::default());
-        let stream = CpalStream::new(&mut cx, Default::default()).unwrap();
+        let stream = CpalStream::new(
+            &mut cx,
+            CpalConfig {
+                output: Default::default(),
+                input: Some(Default::default()),
+            },
+        )
+        .unwrap();
 
         let sample_rate = cx.stream_info().unwrap().sample_rate;
 
-        let mut loader = SymphoniumLoader::new();
+        let cache = SymphoniumCache::default();
 
         // Load all samples
         let samples = SAMPLE_PATHS
             .iter()
             .map(|path| {
-                firewheel::load_audio_file(&mut loader, path, Some(sample_rate), Default::default())
-                    .unwrap()
-                    .into_dyn_resource()
+                let probed = symphonium::probe_from_file(
+                    path, None, // Custom container probe
+                )
+                .unwrap();
+                firewheel::dyn_symphonium_resource(
+                    symphonium::decode(
+                        probed,
+                        &symphonium::DecodeConfig::default(),
+                        Some(sample_rate), // target sample rate
+                        Some(&cache),      // An optional cache
+                        None,              // Custom codec registry
+                    )
+                    .unwrap(),
+                )
             })
             .collect();
 
-        // Load samples for IR node TODO: This is unnecessarily long and can be
-        // improved
         let loaded = IR_SAMPLE_PATHS
             .iter()
             .map(|path| {
-                let sample_resource = firewheel::load_audio_file(
-                    &mut loader,
-                    path,
-                    Some(sample_rate),
-                    Default::default(),
+                let probed = symphonium::probe_from_file(
+                    path, None, // Custom container probe
                 )
-                .unwrap()
-                .into_dyn_resource();
-                let mut buffers = vec![
-                    vec![0.0; sample_resource.len_frames() as usize];
-                    sample_resource.num_channels().get()
-                ];
-                let mut mut_slices: Vec<&mut [f32]> =
-                    buffers.iter_mut().map(|v| v.as_mut_slice()).collect();
-
-                sample_resource.fill_buffers(
-                    &mut mut_slices,
-                    0..sample_resource.len_frames() as usize,
-                    0,
-                );
-
-                buffers
+                .unwrap();
+                SymphoniumAudioF32(
+                    symphonium::decode_f32(
+                        probed,
+                        &symphonium::DecodeConfig::default(),
+                        Some(sample_rate), // target sample rate
+                        Some(&cache),      // An optional cache
+                        None,              // Custom codec registry
+                    )
+                    .unwrap(),
+                )
             })
             .collect::<Vec<_>>();
 
         // Process samples to get multiple channels from few files
         let ir_samples = vec![
-            ("Outside (Mono)", { vec![loaded[0][0].clone()] }),
-            ("Outside (Stereo)", { loaded[0].clone() }),
-            ("Hall (Mono)", { vec![loaded[1][0].clone()] }),
-            ("Hall (Stereo)", { loaded[1].clone() }),
+            ("Outside (Mono)", vec![loaded[0][0].clone()].into()),
+            ("Outside (Stereo)", loaded[0].clone().into()),
+            ("Hall (Mono)", vec![loaded[1][0].clone()].into()),
+            ("Hall (Stereo)", loaded[1].clone().into()),
         ];
 
         Self {
@@ -133,8 +143,8 @@ impl AudioSystem {
     }
 
     pub fn remove_node(&mut self, node_id: NodeID) {
-        if let Err(_) = self.cx.remove_node(node_id) {
-            tracing::error!("Node already removed!");
+        if let Err(e) = self.cx.remove_node(node_id) {
+            tracing::error!("{e}");
         }
     }
 
@@ -148,21 +158,19 @@ impl AudioSystem {
                 VolumeNode::default(),
                 Some(VolumeNodeConfig {
                     channels: NonZeroChannelCount::MONO,
-                    ..Default::default()
                 }),
             ),
             NodeType::VolumeStereo => self.cx.add_node(
                 VolumeNode::default(),
                 Some(VolumeNodeConfig {
                     channels: NonZeroChannelCount::STEREO,
-                    ..Default::default()
                 }),
             ),
             NodeType::VolumePan => self.cx.add_node(VolumePanNode::default(), None),
             NodeType::FastLowpass => self.cx.add_node(FastLowpassNode::<2>::default(), None),
             NodeType::FastHighpass => self.cx.add_node(FastHighpassNode::<2>::default(), None),
             NodeType::FastBandpass => self.cx.add_node(FastBandpassNode::<2>::default(), None),
-            NodeType::SVF => self.cx.add_node(SvfNode::<2>::default(), None),
+            NodeType::Svf => self.cx.add_node(SvfNode::<2>::default(), None),
             NodeType::MixMono => self.cx.add_node(
                 MixNode::default(),
                 Some(MixNodeConfig {
@@ -178,81 +186,72 @@ impl AudioSystem {
             NodeType::Sampler => self.cx.add_node(SamplerNode::default(), None),
             NodeType::Freeverb => self.cx.add_node(FreeverbNode::default(), None),
             NodeType::ConvolutionMono => self.cx.add_node(
-                ConvolutionNode::<1>::default(),
+                ConvolutionNode::default(),
                 Some(ConvolutionNodeConfig {
-                    max_impulse_channel_count: ChannelCount::MONO,
+                    channels: NonZeroChannelCount::MONO,
                     ..Default::default()
                 }),
             ),
-            NodeType::ConvolutionStereo => self.cx.add_node(ConvolutionNode::<2>::default(), None),
+            NodeType::ConvolutionStereo => self.cx.add_node(ConvolutionNode::default(), None),
+        }
+        .expect("Failed to add node");
+
+        let node = match node_type {
+            NodeType::BeepTest => GuiAudioNodeType::BeepTest {
+                params: Default::default(),
+            },
+            NodeType::WhiteNoiseGen => GuiAudioNodeType::WhiteNoiseGen {
+                params: Default::default(),
+            },
+            NodeType::PinkNoiseGen => GuiAudioNodeType::PinkNoiseGen {
+                params: Default::default(),
+            },
+            NodeType::StereoToMono => GuiAudioNodeType::StereoToMono,
+            NodeType::VolumeMono => GuiAudioNodeType::VolumeMono {
+                params: Default::default(),
+            },
+            NodeType::VolumeStereo => GuiAudioNodeType::VolumeStereo {
+                params: Default::default(),
+            },
+            NodeType::VolumePan => GuiAudioNodeType::VolumePan {
+                params: Default::default(),
+            },
+            NodeType::FastLowpass => GuiAudioNodeType::FastLowpass {
+                params: Default::default(),
+            },
+            NodeType::FastHighpass => GuiAudioNodeType::FastHighpass {
+                params: Default::default(),
+            },
+            NodeType::FastBandpass => GuiAudioNodeType::FastBandpass {
+                params: Default::default(),
+            },
+            NodeType::Svf => GuiAudioNodeType::Svf {
+                params: Default::default(),
+            },
+            NodeType::MixMono => GuiAudioNodeType::MixMono {
+                params: Default::default(),
+            },
+            NodeType::MixStereo => GuiAudioNodeType::MixStereo {
+                params: Default::default(),
+            },
+            NodeType::Sampler => GuiAudioNodeType::Sampler {
+                params: Default::default(),
+            },
+            NodeType::Freeverb => GuiAudioNodeType::Freeverb {
+                params: Default::default(),
+            },
+            NodeType::ConvolutionMono => GuiAudioNodeType::ConvolutionMono {
+                params: Default::default(),
+            },
+            NodeType::ConvolutionStereo => GuiAudioNodeType::ConvolutionStereo {
+                params: Default::default(),
+            },
         };
 
-        match node_type {
-            NodeType::BeepTest => GuiAudioNode::BeepTest {
-                id,
-                params: Default::default(),
-            },
-            NodeType::WhiteNoiseGen => GuiAudioNode::WhiteNoiseGen {
-                id,
-                params: Default::default(),
-            },
-            NodeType::PinkNoiseGen => GuiAudioNode::PinkNoiseGen {
-                id,
-                params: Default::default(),
-            },
-            NodeType::StereoToMono => GuiAudioNode::StereoToMono { id },
-            NodeType::VolumeMono => GuiAudioNode::VolumeMono {
-                id,
-                params: Default::default(),
-            },
-            NodeType::VolumeStereo => GuiAudioNode::VolumeStereo {
-                id,
-                params: Default::default(),
-            },
-            NodeType::VolumePan => GuiAudioNode::VolumePan {
-                id,
-                params: Default::default(),
-            },
-            NodeType::FastLowpass => GuiAudioNode::FastLowpass {
-                id,
-                params: Default::default(),
-            },
-            NodeType::FastHighpass => GuiAudioNode::FastHighpass {
-                id,
-                params: Default::default(),
-            },
-            NodeType::FastBandpass => GuiAudioNode::FastBandpass {
-                id,
-                params: Default::default(),
-            },
-            NodeType::SVF => GuiAudioNode::SVF {
-                id,
-                params: Default::default(),
-            },
-            NodeType::MixMono => GuiAudioNode::MixMono {
-                id,
-                params: Default::default(),
-            },
-            NodeType::MixStereo => GuiAudioNode::MixStereo {
-                id,
-                params: Default::default(),
-            },
-            NodeType::Sampler => GuiAudioNode::Sampler {
-                id,
-                params: Default::default(),
-            },
-            NodeType::Freeverb => GuiAudioNode::Freeverb {
-                id,
-                params: Default::default(),
-            },
-            NodeType::ConvolutionMono => GuiAudioNode::ConvolutionMono {
-                id,
-                params: Default::default(),
-            },
-            NodeType::ConvolutionStereo => GuiAudioNode::ConvolutionStereo {
-                id,
-                params: Default::default(),
-            },
+        GuiAudioNode {
+            node,
+            id,
+            bypassed: false,
         }
     }
 
@@ -288,22 +287,23 @@ impl AudioSystem {
 
     pub fn update(&mut self) {
         // Update the firewheel context.
-        // This must be called reguarly (i.e. once every frame).
+        // This must be called regularly (i.e. once every frame).
         if let Err(e) = self.cx.update() {
             tracing::error!("{:?}", &e);
         }
 
-        if let Err(e) = self.stream.poll_status() {
-            tracing::error!("{:?}", &e);
+        // Log any stream errors/warnings that have occurred.
+        self.stream.log_status();
 
-            // The stream has stopped unexpectedly (i.e the user has
-            // unplugged their headphones.)
-            //
-            // Typically you should start a new stream as soon as
-            // possible to resume processing (even if it's a dummy
-            // output device).
-            //
-            // In this example we just quit the application.
+        // The stream has stopped unexpectedly (i.e the user has
+        // unplugged their headphones.)
+        //
+        // Typically you should start a new stream as soon as
+        // possible to resume processing (even if it's a dummy
+        // output device).
+        //
+        // In this example we just quit the application.
+        if !self.stream.all_streams_ok() {
             panic!("Stream stopped unexpectedly!");
         }
     }
@@ -313,10 +313,6 @@ impl AudioSystem {
         for node_id in nodes {
             let _ = self.cx.remove_node(node_id);
         }
-    }
-
-    pub fn queue_event(&mut self, node_id: NodeID, event: NodeEventType) {
-        self.cx.queue_event_for(node_id, event);
     }
 
     pub fn event_queue(&mut self, node_id: NodeID) -> ContextQueue<'_> {

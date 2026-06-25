@@ -1,6 +1,10 @@
 //! A simple node that demonstrates having a handle with shared state for
 //! sending data back to the user.
 
+// The use of `bevy_platform` is optional, but it is recommended for better
+// compatibility with webassembly, no_std, and platforms without 64 bit atomics.
+use bevy_platform::sync::atomic::{AtomicU32, Ordering};
+use firewheel::node::NodeError;
 use firewheel::{
     atomic_float::AtomicF32,
     channel_config::{ChannelConfig, ChannelCount},
@@ -13,9 +17,6 @@ use firewheel::{
     },
     StreamInfo,
 };
-// The use of `bevy_platform` is optional, but it is recommended for better
-// compatibility with webassembly, no_std, and platforms without 64 bit atomics.
-use bevy_platform::sync::atomic::{AtomicU32, Ordering};
 
 #[derive(Debug)]
 struct SharedState {
@@ -39,18 +40,16 @@ struct SharedState {
 // send the rms value from the processor to the user.
 //
 // ------------------------------------------------------------------------------
-/// This node roughly estimates the RMS (root-mean-square, a meaasure of loundess)
+/// This node roughly estimates the RMS (root-mean-square, a measure of loudness)
 /// of a mono signal.
 ///
 /// Note this node doesn't calculate the true RMS (That requires a much more
 /// expensive algorithm using a sliding window.)
 #[derive(Debug, Diff, Patch, Clone, Copy)]
 pub struct FastRmsNode {
-    /// Whether or not this node is enabled.
-    pub enabled: bool,
     /// The size of the window used to measure the RMS value.
     ///
-    /// Smaller values are better at detecting short bursts of loundess (transients),
+    /// Smaller values are better at detecting short bursts of loudness (transients),
     /// while larger values are better for measuring loudness on a broader time scale.
     ///
     /// By default this is set to `0.05` (50ms).
@@ -60,7 +59,6 @@ pub struct FastRmsNode {
 impl Default for FastRmsNode {
     fn default() -> Self {
         Self {
-            enabled: true,
             window_size_secs: 50.0 / 1_000.0,
         }
     }
@@ -105,10 +103,10 @@ impl AudioNode for FastRmsNode {
 
     // Return information about your node. This method is only ever called
     // once.
-    fn info(&self, _config: &Self::Configuration) -> AudioNodeInfo {
+    fn info(&self, _config: &Self::Configuration) -> Result<AudioNodeInfo, NodeError> {
         // The builder pattern is used for future-proofness as it is likely that
         // more fields will be added in the future.
-        AudioNodeInfo::new()
+        Ok(AudioNodeInfo::new()
             // A static name used for debugging purposes.
             .debug_name("example_fast_rms")
             // The configuration of the input/output ports.
@@ -121,7 +119,7 @@ impl AudioNode for FastRmsNode {
             //
             // The user accesses this state via `FirewheelCtx::node_state` and
             // `FirewheelCtx::node_state_mut`.
-            .custom_state(FastRmsState::new())
+            .custom_state(FastRmsState::new()))
     }
 
     // Construct the realtime processor counterpart using the given information
@@ -133,21 +131,21 @@ impl AudioNode for FastRmsNode {
         &self,
         _config: &Self::Configuration,
         cx: ConstructProcessorContext,
-    ) -> impl AudioNodeProcessor {
+    ) -> Result<impl AudioNodeProcessor, NodeError> {
         let window_frames =
             (self.window_size_secs * cx.stream_info.sample_rate.get() as f32).round() as usize;
 
         // Extract the custom state so we can get a reference to the shared state.
         let custom_state = cx.custom_state::<FastRmsState>().unwrap();
 
-        Processor {
-            params: self.clone(),
+        Ok(Processor {
+            params: *self,
             shared_state: ArcGc::clone(&custom_state.shared_state),
             squares: 0.0,
             num_squared_values: 0,
             window_frames,
             last_read_count: 0,
-        }
+        })
     }
 }
 
@@ -162,18 +160,18 @@ struct Processor {
 }
 
 impl AudioNodeProcessor for Processor {
-    // The realtime process method.
-    fn process(
-        &mut self,
-        // Information about the process block.
-        info: &ProcInfo,
-        // The buffers of data to process.
-        buffers: ProcBuffers,
-        // The list of events for our node to process.
-        events: &mut ProcEvents,
-        // Extra buffers and utilities.
-        _extra: &mut ProcExtra,
-    ) -> ProcessStatus {
+    // Called when there are new events for this node to process.
+    //
+    // This is called once before the first call to `process`, and after that
+    // it will be called whenever there are new events (including when the
+    // node is bypassed).
+    //
+    // Unless this node is bypassed, then [`AudioNodeProcessor::process`] will be
+    // called immediately after.
+    //
+    // This is always called in a realtime thread, so do not perform any
+    // realtime-unsafe operations.
+    fn events(&mut self, info: &ProcInfo, events: &mut ProcEvents, _extra: &mut ProcExtra) {
         for patch in events.drain_patches::<FastRmsNode>() {
             match patch {
                 FastRmsNodePatch::WindowSizeSecs(window_size_secs) => {
@@ -187,21 +185,42 @@ impl AudioNodeProcessor for Processor {
                         self.num_squared_values = 0;
                     }
                 }
-                _ => {}
             }
 
             self.params.apply(patch);
         }
+    }
 
-        if !self.params.enabled {
+    // Called when the node has been fully bypassed/un-bypassed.
+    //
+    // The Firewheel processor automatically handles bypass declicking, so
+    // there is no need to handle that manually.
+    //
+    // This is always called in a realtime thread, so do not perform any
+    // realtime-unsafe operations.
+    fn bypassed(&mut self, bypassed: bool) {
+        if bypassed {
             self.shared_state.rms_value.store(0.0, Ordering::Relaxed);
 
             self.squares = 0.0;
             self.num_squared_values = 0;
-
-            return ProcessStatus::Bypass;
         }
+    }
 
+    // The realtime process method.
+    //
+    // This is always called in a realtime thread, so do not perform any
+    // realtime-unsafe operations.
+    fn process(
+        &mut self,
+        // Information about the process block.
+        info: &ProcInfo,
+        // The buffers of data to process.
+        // If the node is currently bypassed, then this will be `None`.
+        buffers: ProcBuffers,
+        // Extra buffers and utilities.
+        _extra: &mut ProcExtra,
+    ) -> ProcessStatus {
         let mut frames_processed = 0;
         while frames_processed < info.frames {
             let process_frames =
